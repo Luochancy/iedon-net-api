@@ -18,6 +18,7 @@ import { createTransport } from "nodemailer";
 export class NodemailerMailProvider extends DefaultMailProvider {
   constructor(app, mailSettings) {
     super(app, mailSettings);
+    this.transporter = createTransport(this.mailSettings.nodemailer);
   }
 
   async send(to, subject, content, passthrough) {
@@ -30,7 +31,7 @@ export class NodemailerMailProvider extends DefaultMailProvider {
         html: content,
       };
       if (passthrough) Object.assign(options, passthrough);
-      createTransport(this.mailSettings.nodemailer).sendMail(
+      this.transporter.sendMail(
         options,
         (error, info) => {
           if (error) {

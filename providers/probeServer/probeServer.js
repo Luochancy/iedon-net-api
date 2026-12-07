@@ -102,7 +102,7 @@ class ProbeServer {
 
   async bindSocket(type, address) {
     return new Promise((resolve, reject) => {
-      const socket = dgram.createSocket({ type, reuseAddr: true });
+      const socket = dgram.createSocket({ type, reuseAddr: true, ipv6Only: type === "udp6" });
       const bindErrorHandler = (err) => {
         socket.close();
         reject(err);

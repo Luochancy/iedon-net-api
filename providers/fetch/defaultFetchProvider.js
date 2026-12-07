@@ -20,24 +20,31 @@ export class DefaultFetchProvider {
   }
 
   async send(url, options = {}, dataType = 'json') {
-    const finalOptions = { ...options };
-    const optionsToMerge = this.fetchSettings.fetch.options || {};
+    const defaultOptions = this.fetchSettings.fetch.options || {};
+    const { headers: defaultHeaders, ...restDefaultOptions } = defaultOptions;
+    const { headers: callerHeaders, ...restCallerOptions } = options;
 
-    // Deep merge the headers instead of overwriting them
-    if (finalOptions.headers) {
-      finalOptions.headers = { 
-        ...finalOptions.headers, 
-        ...optionsToMerge.headers 
+    // Defaults first so per-request options/headers (e.g. Authorization, timeout) take precedence
+    const finalOptions = {
+      ...restDefaultOptions,
+      ...restCallerOptions,
+    };
+    if (defaultHeaders || callerHeaders) {
+      finalOptions.headers = {
+        ...(defaultHeaders || {}),
+        ...(callerHeaders || {}),
       };
-      // Create a new options object without headers to prevent double-processing
-      const { headers, ...restOptions } = optionsToMerge;
-      Object.assign(finalOptions, restOptions);
-    } else {
-      Object.assign(finalOptions, optionsToMerge);
     }
 
+    const { timeout = 10000, ...fetchOptions } = finalOptions;
+    const controller = new AbortController();
+    const id = setTimeout(() => controller.abort(), timeout);
+
     try {
-      const response = await this._fetch(new URL(url), finalOptions);
+      const response = await fetch(new URL(url), {
+        ...fetchOptions,
+        signal: controller.signal,
+      });
       if (response.status !== 200 && this.fetchSettings.logging) {
         this.logger.warn(`[DefaultRequestProvider] Got HTTP Status ${response.status} for request ${url}`);
       }
@@ -57,12 +64,13 @@ export class DefaultFetchProvider {
     } catch (error) {
       if (this.fetchSettings.logging) this.logger.error(error);
       return null;
+    } finally {
+      clearTimeout(id);
     }
   }
 
   async get(url, dataType = 'json', options = {}) {
-    const finalOptions = options;
-    finalOptions.method = 'GET';
+    const finalOptions = { ...options, method: 'GET' };
     return await this.send(url, finalOptions, dataType);
   }
   async post(url, data, dataType = 'json', options = {}) {
@@ -70,26 +78,16 @@ export class DefaultFetchProvider {
     if (dataType === 'json') {
       if (typeof _data !== 'string') _data = JSON.stringify(data);
     }
+    const { headers: callerHeaders, ...restCallerOptions } = options;
     const POST_OPTIONS = {
+      ...restCallerOptions,
       method: 'POST',
       body: _data,
       headers: {
-        'Content-Type': this.getContentType(dataType)
-      }
+        'Content-Type': this.getContentType(dataType),
+        ...(callerHeaders || {}),
+      },
     };
-    
-    // Deep merge the headers instead of overwriting them
-    if (options.headers) {
-      POST_OPTIONS.headers = { 
-        ...POST_OPTIONS.headers, 
-        ...options.headers 
-      };
-      // Create a new options object without headers to prevent double-processing
-      const { headers, ...restOptions } = options;
-      Object.assign(POST_OPTIONS, restOptions);
-    } else {
-      Object.assign(POST_OPTIONS, options);
-    }
 
     return await this.send(url, POST_OPTIONS, dataType);
   }
@@ -103,20 +101,5 @@ export class DefaultFetchProvider {
       case 'form': return 'application/x-www-form-urlencoded';
       default: case 'blob': return 'application/octet-stream';
     }
-  }
-
-  async _fetch(resource, options = {}) {
-    const { timeout = 10000 } = options;
-
-    const controller = new AbortController();
-    const id = setTimeout(() => controller.abort(), timeout);
-
-    const response = await fetch(resource, {
-      ...options,
-      signal: controller.signal
-    });
-    clearTimeout(id);
-
-    return response;
   }
 }

@@ -80,6 +80,15 @@ export const getProbeSnapshots = async (c, sessionUuids = []) => {
   const timeout =
     Number(settings.sessionHealthyTimeoutSec) || DEFAULT_PROBE_TIMEOUT_SEC;
 
+  // Cache session:${uuid} Redis lookups across ipv4/ipv6 families within this call
+  const sessionDataCache = new Map();
+  const getSessionDataCached = (sessionUuid) => {
+    if (!sessionDataCache.has(sessionUuid)) {
+      sessionDataCache.set(sessionUuid, redis.getData(`session:${sessionUuid}`));
+    }
+    return sessionDataCache.get(sessionUuid);
+  };
+
   // Build probe family states in batches
   for (let i = 0; i < keyTasks.length; i += BATCH_SIZE) {
     const batch = keyTasks.slice(i, i + BATCH_SIZE);
@@ -91,7 +100,7 @@ export const getProbeSnapshots = async (c, sessionUuids = []) => {
           rawResults.get(key),
           now,
           timeout,
-          redis,
+          getSessionDataCached,
           uuid,
           family
         );
@@ -182,7 +191,7 @@ async function buildProbeFamilyState(
   record,
   now,
   timeout,
-  redis,
+  getSessionDataCached,
   sessionUuid,
   family
 ) {
@@ -198,8 +207,7 @@ async function buildProbeFamilyState(
   // If unhealthy by timestamp, check BGP state from Redis
   if (!isHealthyByTimestamp) {
     try {
-      const sessionKey = `session:${sessionUuid}`;
-      const sessionData = await redis.getData(sessionKey);
+      const sessionData = await getSessionDataCached(sessionUuid);
       if (sessionData && Array.isArray(sessionData.bgp)) {
         // sessionData.bgp can be ipv4, ipv6, ipv4 & ipv6 or mpbgp
         // Determine which BGP types to check based on family
@@ -246,6 +254,9 @@ async function buildProbeFamilyState(
   return {
     timestamp: timestamp > 0 ? timestamp : null,
     status: healthStatus,
-    nat: healthStatus === PROBE_HEALTH_STATUS.HEALTHY && record && record.nat,
+    nat:
+      healthStatus === PROBE_HEALTH_STATUS.HEALTHY && record
+        ? Boolean(record.nat)
+        : null,
   };
 }

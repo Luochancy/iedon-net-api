@@ -19,19 +19,24 @@ export async function useMail(app, mailSettings = {}) {
   let perDay = 0,
     perHour = 0,
     perMinute = 0;
+  const limit = {
+    maxEmailsPerDay: mailSettings.limit?.maxEmailsPerDay ?? Infinity,
+    maxEmailsPerHour: mailSettings.limit?.maxEmailsPerHour ?? Infinity,
+    maxEmailsPerMinute: mailSettings.limit?.maxEmailsPerMinute ?? Infinity,
+  };
   app.mail = new (await import(`./${pn}.js`))[handlerName](app, mailSettings);
   if (typeof app.mail.send === "function") {
     const originalSend = app.mail.send.bind(app.mail);
     app.mail.send = async (to, subject, content, passthrough) => {
       if (
-        perDay >= mailSettings.limit.maxEmailsPerDay ||
-        perHour >= mailSettings.limit.maxEmailsPerHour ||
-        perMinute >= mailSettings.limit.maxEmailsPerMinute
+        perDay >= limit.maxEmailsPerDay ||
+        perHour >= limit.maxEmailsPerHour ||
+        perMinute >= limit.maxEmailsPerMinute
       ) {
         app.logger
           .getLogger("mail")
           .warn(
-            `Limit reached for sending emails. Current limit: Day(${mailSettings.limit.maxEmailsPerDay}), Hour(${mailSettings.limit.maxEmailsPerHour}), Minute(${mailSettings.limit.maxEmailsPerMinute})`
+            `Limit reached for sending emails. Current limit: Day(${limit.maxEmailsPerDay}), Hour(${limit.maxEmailsPerHour}), Minute(${limit.maxEmailsPerMinute})`
           );
         return false;
       }

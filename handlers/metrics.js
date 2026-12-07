@@ -202,7 +202,7 @@ export default async function metricsHandler(c) {
 }
 
 async function collectSessionKeys(c, redis) {
-  const keys = [];
+  const keySet = new Set();
   let cursor = "0";
   const prefix = typeof redis.options?.keyPrefix === "string" ? redis.options.keyPrefix : "";
 
@@ -217,23 +217,20 @@ async function collectSessionKeys(c, redis) {
     if (Array.isArray(batch)) {
       for (const key of batch) {
         if (typeof key !== "string") continue;
-        keys.push(prefix && key.startsWith(prefix) ? key.slice(prefix.length) : key);
+        keySet.add(prefix && key.startsWith(prefix) ? key.slice(prefix.length) : key);
       }
     }
 
     cursor = nextCursor;
   } while (cursor !== "0");
 
-  return keys;
+  return Array.from(keySet);
 }
 
 function respondWithMetrics(c, sessions, probeSnapshots = new Map()) {
-  const lines = [];
-
-  for (const definition of METRIC_DEFINITIONS) {
-    lines.push(`# HELP ${definition.name} ${definition.help}`);
-    lines.push(`# TYPE ${definition.name} ${definition.type}`);
-  }
+  const samplesByMetric = new Map(
+    METRIC_DEFINITIONS.map((definition) => [definition.name, []])
+  );
 
   sessions.forEach((session) => {
     const baseLabels = {
@@ -242,13 +239,23 @@ function respondWithMetrics(c, sessions, probeSnapshots = new Map()) {
       asn: sanitizeLabelValue(String(session?.asn ?? "0")),
     };
 
-    addTimestampMetric(lines, baseLabels, session?.timestamp);
-    addInterfaceMetrics(lines, baseLabels, session?.interface);
-    addRttMetrics(lines, baseLabels, session?.rtt);
-    addBgpMetrics(lines, baseLabels, session?.bgp);
+    addTimestampMetric(samplesByMetric, baseLabels, session?.timestamp);
+    addInterfaceMetrics(samplesByMetric, baseLabels, session?.interface);
+    addRttMetrics(samplesByMetric, baseLabels, session?.rtt);
+    addBgpMetrics(samplesByMetric, baseLabels, session?.bgp);
     const probeSnapshot = probeSnapshots.get(session?.uuid) || createEmptyProbeSnapshot();
-    addProbeMetrics(lines, baseLabels, probeSnapshot);
+    addProbeMetrics(samplesByMetric, baseLabels, probeSnapshot);
   });
+
+  const lines = [];
+  for (const definition of METRIC_DEFINITIONS) {
+    lines.push(`# HELP ${definition.name} ${definition.help}`);
+    lines.push(`# TYPE ${definition.name} ${definition.type}`);
+    const samples = samplesByMetric.get(definition.name);
+    if (samples && samples.length > 0) {
+      lines.push(...samples);
+    }
+  }
 
   const payload = `${lines.join("\n")}\n`;
   c.header("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
@@ -421,7 +428,7 @@ function addProbeMetrics(lines, baseLabels, probeSnapshot) {
   });
 }
 
-function pushSample(lines, name, labels, value) {
+function pushSample(samplesByMetric, name, labels, value) {
   if (!Number.isFinite(value)) return;
 
   const labelEntries = Object.entries(labels).filter(
@@ -433,7 +440,10 @@ function pushSample(lines, name, labels, value) {
         .join(",")}}`
     : "";
 
-  lines.push(`${name}${labelString} ${value}`);
+  const bucket = samplesByMetric.get(name);
+  if (bucket) {
+    bucket.push(`${name}${labelString} ${value}`);
+  }
 }
 
 function sanitizeLabelValue(value) {
@@ -459,12 +469,15 @@ function normalizeTimestamp(timestamp) {
 }
 
 function mapBgpState(state) {
-  if (typeof state !== "string") return -1;
-  const normalized = state.toLowerCase().replace(/[^a-z]/g, "");
+  if (typeof state !== "string") return 0;
+  const normalized = state.trim().toLowerCase();
+  if (!normalized) return 0;
+  const tokens = normalized.split(/[^a-z]+/).filter(Boolean);
   for (const entry of BGP_STATE_VALUES) {
-    if (normalized.includes(entry.key)) {
+    if (entry.key === "other") continue;
+    if (normalized === entry.key || tokens.includes(entry.key)) {
       return entry.value;
     }
   }
-  return -1;
+  return 0;
 }
