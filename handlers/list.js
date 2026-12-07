@@ -155,6 +155,7 @@ async function routers(c) {
     }
   } catch (error) {
     c.var.app.logger.getLogger("app").error(error);
+    return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);
   }
   return makeResponse(c, RESPONSE_CODE.OK, { routers });
 }
@@ -183,6 +184,7 @@ async function posts(c) {
     });
   } catch (error) {
     c.var.app.logger.getLogger("app").error(error);
+    return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);
   }
   return makeResponse(c, RESPONSE_CODE.OK, { posts });
 }
@@ -219,6 +221,7 @@ async function post(c, postId) {
     }
   } catch (error) {
     c.var.app.logger.getLogger("app").error(error);
+    return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);
   }
   return makeResponse(c, RESPONSE_CODE.OK, post);
 }
@@ -253,6 +256,7 @@ async function config(c) {
     };
   } catch (error) {
     c.var.app.logger.getLogger("app").error(error);
+    return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);
   }
   return makeResponse(c, RESPONSE_CODE.OK, config);
 }

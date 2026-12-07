@@ -17,9 +17,20 @@ const RATE_LIMIT_MAX = 8;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const rateLimitMap = new Map(); // asn -> number[] (timestamps)
 
+const PING_FETCH_TIMEOUT_MS = 15_000;
+const TRACEROUTE_FETCH_TIMEOUT_MS = 65_000;
+
 function checkRateLimit(asn) {
   const now = Date.now();
-  const key = String(asn);
+  const key = String(asn).replace(/^AS/i, "").trim();
+  // Prune stale keys periodically if map grows large
+  if (rateLimitMap.size > 1000) {
+    for (const [k, ts] of rateLimitMap.entries()) {
+      if (ts.length === 0 || ts[ts.length - 1] <= now - RATE_LIMIT_WINDOW_MS) {
+        rateLimitMap.delete(k);
+      }
+    }
+  }
   let timestamps = rateLimitMap.get(key);
   if (!timestamps) {
     timestamps = [];
@@ -163,10 +174,21 @@ async function getProtocolDetail(c) {
 
   let session;
   try {
-    session = await c.var.app.models.bgpSessions.findOne({
-      attributes: ["router", "interface"],
-      where: { interface: name },
-    });
+    // Support both raw interface names and BIRD protocol names like DN42_<asn>_<iface>[_v4|_v6]
+    const lookupIfaces = [name];
+    const birdNameMatch = name.match(/^DN42_(\d+)_(.+?)(?:_v[46])?$/);
+    if (birdNameMatch) {
+      lookupIfaces.push(birdNameMatch[2]);
+    }
+    for (const ifaceCandidate of lookupIfaces) {
+      session = await c.var.app.models.bgpSessions.findOne({
+        attributes: ["router", "interface"],
+        where: birdNameMatch && ifaceCandidate !== name
+          ? { asn: Number(birdNameMatch[1]), interface: ifaceCandidate }
+          : { interface: ifaceCandidate },
+      });
+      if (session) break;
+    }
   } catch (error) {
     c.var.app.logger.getLogger("app").error(error);
     return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);
@@ -175,6 +197,9 @@ async function getProtocolDetail(c) {
   if (!session) return makeResponse(c, RESPONSE_CODE.NOT_FOUND);
 
   const routerUuid = session.dataValues.router;
+  const publicRouter = await ensurePublicRouter(c, routerUuid);
+  if (!publicRouter) return makeResponse(c, RESPONSE_CODE.NOT_FOUND);
+
   try {
     const result = await fetchProtocolDetailFromRouter(c, routerUuid, name);
     if (result.unavailable) return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
@@ -188,23 +213,28 @@ async function getProtocolDetail(c) {
   }
 }
 
-// GET /lg/routes/:prefix[?router=<uuid>] — authenticated, verify ASN ownership via protocol lookup
+// GET /lg/routes/:prefix[?router=<uuid>] — authenticated
 async function getRoutes(c, prefix) {
   if (!prefix) return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
 
   const userAsn = Number(c.var.state.asn);
 
-  // If router specified, verify ownership and query only that router
+  // If router specified, verify router is public (or user has a session on it)
   const requestedRouter = c.req.query("router");
   if (requestedRouter) {
-    // Verify user has a session on this router
     try {
-      const session = await c.var.app.models.bgpSessions.findOne({
-        attributes: ["router"],
-        where: { asn: userAsn, router: requestedRouter },
-      });
-      if (!session) return makeResponse(c, RESPONSE_CODE.NOT_FOUND);
-    } catch (_) {}
+      const publicRouter = await ensurePublicRouter(c, requestedRouter);
+      if (!publicRouter) {
+        const session = await c.var.app.models.bgpSessions.findOne({
+          attributes: ["router"],
+          where: { asn: userAsn, router: requestedRouter },
+        });
+        if (!session) return makeResponse(c, RESPONSE_CODE.NOT_FOUND);
+      }
+    } catch (error) {
+      c.var.app.logger.getLogger("app").error(error);
+      return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);
+    }
     const [url, agentSecret] = await getRouterCbParams(c, requestedRouter);
     if (!url || !agentSecret) return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
     try {
@@ -315,12 +345,18 @@ async function handlePing(c) {
   const rateLimit = checkRateLimit(c.var.state.asn);
   if (rateLimit.limited) {
     c.header("Retry-After", String(rateLimit.retryAfter));
-    return c.status(429).json({ code: 429, message: `Rate limit exceeded. Try again in ${rateLimit.retryAfter}s.`, data: null });
+    return c.json(
+      { code: 429, message: `Rate limit exceeded. Try again in ${rateLimit.retryAfter}s.`, data: null },
+      429
+    );
   }
 
   // DN42 IP check
   if (!isDn42Address(target)) {
-    return c.status(403).json({ code: 403, message: "Target must be a DN42 address (172.20.0.0/14 or fd00::/8)", data: null });
+    return c.json(
+      { code: 403, message: "Target must be a DN42 address (172.20.0.0/14 or fd00::/8)", data: null },
+      403
+    );
   }
 
   const routerUuid = c.req.query("router");
@@ -333,7 +369,8 @@ async function handlePing(c) {
     try {
       const response = await c.var.app.fetch.get(
         `${url}/lg/ping?target=${encodeURIComponent(target)}`,
-        "json"
+        "json",
+        { timeout: PING_FETCH_TIMEOUT_MS }
       );
       if (response && response.status === 200 && response.data) {
         return makeResponse(c, RESPONSE_CODE.OK, response.data.data || response.data);
@@ -379,11 +416,12 @@ async function handlePing(c) {
     try {
       const response = await c.var.app.fetch.get(
         `${url}/lg/ping?target=${encodeURIComponent(target)}`,
-        "json"
+        "json",
+        { timeout: PING_FETCH_TIMEOUT_MS }
       );
       if (response && response.status === 200 && response.data) {
         const data = response.data.data || response.data;
-        data.router = rid;
+        if (data && typeof data === "object") data.router = rid;
         return makeResponse(c, RESPONSE_CODE.OK, data);
       }
     } catch (error) {
@@ -403,12 +441,18 @@ async function handleTraceroute(c) {
   const rateLimit = checkRateLimit(c.var.state.asn);
   if (rateLimit.limited) {
     c.header("Retry-After", String(rateLimit.retryAfter));
-    return c.status(429).json({ code: 429, message: `Rate limit exceeded. Try again in ${rateLimit.retryAfter}s.`, data: null });
+    return c.json(
+      { code: 429, message: `Rate limit exceeded. Try again in ${rateLimit.retryAfter}s.`, data: null },
+      429
+    );
   }
 
   // DN42 IP check
   if (!isDn42Address(target)) {
-    return c.status(403).json({ code: 403, message: "Target must be a DN42 address (172.20.0.0/14 or fd00::/8)", data: null });
+    return c.json(
+      { code: 403, message: "Target must be a DN42 address (172.20.0.0/14 or fd00::/8)", data: null },
+      403
+    );
   }
 
   const routerUuid = c.req.query("router");
@@ -421,7 +465,8 @@ async function handleTraceroute(c) {
     try {
       const response = await c.var.app.fetch.get(
         `${url}/lg/traceroute?target=${encodeURIComponent(target)}`,
-        "json"
+        "json",
+        { timeout: TRACEROUTE_FETCH_TIMEOUT_MS }
       );
       if (response && response.status === 200 && response.data) {
         return makeResponse(c, RESPONSE_CODE.OK, response.data.data || response.data);
@@ -466,11 +511,12 @@ async function handleTraceroute(c) {
     try {
       const response = await c.var.app.fetch.get(
         `${url}/lg/traceroute?target=${encodeURIComponent(target)}`,
-        "json"
+        "json",
+        { timeout: TRACEROUTE_FETCH_TIMEOUT_MS }
       );
       if (response && response.status === 200 && response.data) {
         const data = response.data.data || response.data;
-        data.router = rid;
+        if (data && typeof data === "object") data.router = rid;
         return makeResponse(c, RESPONSE_CODE.OK, data);
       }
     } catch (error) {
@@ -498,7 +544,13 @@ export default async function (c) {
   // GET /lg/routes/:prefix — authenticated (prefix may contain slashes)
   const routesMatch = path.match(/^\/lg\/routes\/(.+)$/);
   if (routesMatch) {
-    return await getRoutes(c, decodeURIComponent(routesMatch[1]));
+    let decodedPrefix;
+    try {
+      decodedPrefix = decodeURIComponent(routesMatch[1]);
+    } catch {
+      return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+    }
+    return await getRoutes(c, decodedPrefix);
   }
 
   // GET /lg/ping?target=... — authenticated

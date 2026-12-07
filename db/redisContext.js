@@ -71,6 +71,53 @@ export async function useRedisContext(app, redisSettings) {
     `,
   });
 
+  // Atomically remove a single session UUID from an ASN enum entry
+  redis.defineCommand("removeEnumSession", {
+    numberOfKeys: 1,
+    lua: `
+      local key = KEYS[1]
+      local uuid = ARGV[1]
+      local existing = redis.call('GET', key)
+      if not existing then
+        return 0
+      end
+      local data = cjson.decode(existing)
+      if data[uuid] == nil then
+        return 0
+      end
+      data[uuid] = nil
+      if next(data) == nil then
+        redis.call('DEL', key)
+      else
+        redis.call('SET', key, cjson.encode(data))
+      end
+      return 1
+    `,
+  });
+
+  // Atomically release a lock only if the token matches
+  redis.defineCommand("releaseLock", {
+    numberOfKeys: 1,
+    lua: `
+      if redis.call('GET', KEYS[1]) == ARGV[1] then
+        return redis.call('DEL', KEYS[1])
+      end
+      return 0
+    `,
+  });
+
+  // Atomically increment a rate-limit counter with TTL on first hit
+  redis.defineCommand("incrWithExpire", {
+    numberOfKeys: 1,
+    lua: `
+      local count = redis.call('INCR', KEYS[1])
+      if count == 1 then
+        redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+      end
+      return count
+    `,
+  });
+
   app.redis = {
     setData: async (key, data) => {
       try {
@@ -121,6 +168,30 @@ export async function useRedisContext(app, redisSettings) {
       } catch (err) {
         dbLogger.error(`Error deleting data from redis for key ${key}:`, err);
         return false;
+      }
+    },
+    removeEnumSession: async (key, sessionUuid) => {
+      try {
+        return (await redis.removeEnumSession(key, sessionUuid)) > 0;
+      } catch (err) {
+        dbLogger.error(`Error removing session ${sessionUuid} from ${key}:`, err);
+        return false;
+      }
+    },
+    releaseLock: async (key, token) => {
+      try {
+        return (await redis.releaseLock(key, token)) > 0;
+      } catch (err) {
+        dbLogger.error(`Error releasing lock for key ${key}:`, err);
+        return false;
+      }
+    },
+    incrWithExpire: async (key, ttlSeconds) => {
+      try {
+        return Number(await redis.incrWithExpire(key, ttlSeconds));
+      } catch (err) {
+        dbLogger.error(`Error incrementing counter for key ${key}:`, err);
+        return null;
       }
     },
     getInstance: () => redis,

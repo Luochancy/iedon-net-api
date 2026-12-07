@@ -28,9 +28,20 @@ export default async function (c) {
     return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
   }
   const action = c.var.body.action;
-  return handlers[action]
+  return typeof action === "string" && Object.hasOwn(handlers, action)
     ? await handlers[action](c)
     : makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+}
+
+// Strip HTML tags iteratively to prevent nested/malformed tag XSS bypasses
+function stripHtmlTags(str) {
+  let prev;
+  let out = String(str ?? "");
+  do {
+    prev = out;
+    out = out.replace(/<[^>]*>?/g, "");
+  } while (out !== prev);
+  return out;
 }
 
 const handlers = {
@@ -48,9 +59,6 @@ const handlers = {
       return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
     }
 
-    // Sanitize: strip HTML tags to prevent stored XSS
-    const sanitize = (str) => str.replace(/<[^>]*>/g, "");
-
     if (type === "update") {
       if (nullOrEmpty(postId) || typeof postId !== "number")
         return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
@@ -58,9 +66,9 @@ const handlers = {
 
     try {
       const model = {
-        category: sanitize(category),
-        title: sanitize(title),
-        content,
+        category: stripHtmlTags(category),
+        title: stripHtmlTags(title),
+        content: stripHtmlTags(content),
       };
 
       if (type === "update") {
@@ -172,7 +180,8 @@ const handlers = {
           extensions: r.dataValues.extensions
             ? JSON.parse(r.dataValues.extensions)
             : [],
-          agentSecret: r.dataValues.agent_secret || "",
+          agentSecret: "",
+          hasAgentSecret: Boolean(r.dataValues.agent_secret),
           allowedPolicies: r.dataValues.allowed_policies
             ? JSON.parse(r.dataValues.allowed_policies)
             : [],
@@ -181,6 +190,7 @@ const handlers = {
       }
     } catch (error) {
       c.var.app.logger.getLogger("app").error(error);
+      return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);
     }
     return makeResponse(c, RESPONSE_CODE.OK, { routers });
   },
@@ -214,6 +224,8 @@ const handlers = {
       nullOrEmpty(name) ||
       nullOrEmpty(sessionCapacity) ||
       typeof sessionCapacity !== "number" ||
+      !Number.isInteger(sessionCapacity) ||
+      sessionCapacity < 0 ||
       typeof callbackUrl !== "string" ||
       nullOrEmpty(callbackUrl) ||
       !Array.isArray(linkTypes) ||
@@ -258,8 +270,8 @@ const handlers = {
         ipv6,
         ipv6LinkLocal,
         linkTypes: JSON.stringify(linkTypes),
-        extensions: JSON.stringify(extensions),
-        allowedPolicies: JSON.stringify(allowedPolicies),
+        extensions: JSON.stringify(Array.isArray(extensions) ? extensions : []),
+        allowedPolicies: JSON.stringify(Array.isArray(allowedPolicies) ? allowedPolicies : []),
       };
 
       if (type === "update" && !nullOrEmpty(agentSecret)) {
@@ -300,6 +312,10 @@ const handlers = {
       c.var.app.logger.getLogger("app").error(error);
       return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);
     }
+    await Promise.allSettled([
+      c.var.app.redis.deleteData(`router:${routerUuid}`),
+      c.var.app.redis.deleteData(`router:${routerUuid}:directInterface`),
+    ]);
     return makeResponse(c, RESPONSE_CODE.OK);
   },
 
@@ -307,19 +323,24 @@ const handlers = {
     try {
       const { netAsn, netName, netDesc, footerText, maintenanceText } =
         c.var.body;
+      const trimmedAsn = typeof netAsn === "string" ? netAsn.trim() : "";
+      const parsedAsn = Number(trimmedAsn);
       if (
-        nullOrEmpty(netAsn) ||
-        typeof netAsn !== "string" ||
+        nullOrEmpty(trimmedAsn) ||
+        !/^\d+$/.test(trimmedAsn) ||
+        !Number.isSafeInteger(parsedAsn) ||
+        parsedAsn < ASN_MIN ||
+        parsedAsn > ASN_MAX ||
         nullOrEmpty(netName) ||
         typeof netName !== "string" ||
-        isNaN(Number(netAsn)) ||
-        Number(netAsn) < ASN_MIN ||
-        Number(netAsn) > ASN_MAX
+        (netDesc !== undefined && netDesc !== null && typeof netDesc !== "string") ||
+        (footerText !== undefined && footerText !== null && typeof footerText !== "string") ||
+        (maintenanceText !== undefined && maintenanceText !== null && typeof maintenanceText !== "string")
       ) {
         return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
       }
       await c.var.app.models.settings.update(
-        { value: netAsn },
+        { value: trimmedAsn },
         { where: { key: "NET_ASN" } }
       );
       await c.var.app.models.settings.update(

@@ -76,13 +76,40 @@ export const PEERING_STATUS = {
 
 const AUTHORIZATION_HEADER = "Authorization";
 
-export async function getRouterCbParams(c, routerUuid, transaction = null) {
+const DIRECT_IFACE_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,14}$/;
+const HOSTNAME_REGEX = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
+
+function parseHostPortEndpoint(raw) {
+  const s = String(raw).trim();
+  if (!s || /[\s/@?#\\]/.test(s)) return null;
+  let host = "";
+  let portStr = "";
+  if (s.startsWith("[")) {
+    const closeIdx = s.indexOf("]");
+    if (closeIdx === -1 || s[closeIdx + 1] !== ":") return null;
+    host = s.slice(1, closeIdx);
+    portStr = s.slice(closeIdx + 2);
+    if (!IPV6_REGEX.test(host)) return null;
+  } else {
+    const colonIdx = s.lastIndexOf(":");
+    if (colonIdx <= 0 || s.indexOf(":") !== colonIdx) return null;
+    host = s.slice(0, colonIdx);
+    portStr = s.slice(colonIdx + 1);
+    if (!IPV4_REGEX.test(host) && !HOSTNAME_REGEX.test(host)) return null;
+    if (host.length > 253) return null;
+  }
+  if (!/^\d{1,5}$/.test(portStr)) return null;
+  const port = Number(portStr);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return s.startsWith("[") ? `[${host}]:${port}` : `${host}:${port}`;
+}
+
+export async function getRouterCbParams(c, routerUuid, transaction = null, requirePublic = true) {
+  const where = { uuid: routerUuid };
+  if (requirePublic) where.public = true;
   const options = {
     attributes: ["agent_secret", "callback_url"],
-    where: {
-      uuid: routerUuid,
-      public: true,
-    },
+    where,
   };
   if (transaction !== null) Object.assign(options, { transaction });
   const result = await c.var.app.models.routers.findOne(options);
@@ -173,8 +200,16 @@ export async function generalAgentHandler(c, action) {
       return makeResponse(c, RESPONSE_CODE.NOT_FOUND);
     }
 
+    const isAdmin = await isUserAdmin(c);
+
     // Reject requests are not belonging to this user
-    if (session.asn !== Number(c.var.state.asn) && !(await isUserAdmin(c))) {
+    if (session.asn !== Number(c.var.state.asn) && !isAdmin) {
+      await transaction.rollback();
+      return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+    }
+
+    // Ensure router matches the session's actual router
+    if (session.router !== routerUuid) {
       await transaction.rollback();
       return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
     }
@@ -183,7 +218,7 @@ export async function generalAgentHandler(c, action) {
     if (
       !canSessionBeModified(session.status) &&
       action !== "delete" &&
-      !(await isUserAdmin(c))
+      !isAdmin
     ) {
       await transaction.rollback();
       return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
@@ -191,8 +226,9 @@ export async function generalAgentHandler(c, action) {
 
     const [url, agentSecret] = await getRouterCbParams(
       c,
-      routerUuid,
-      transaction
+      session.router,
+      transaction,
+      !isAdmin
     );
     if (!url || !agentSecret) {
       await transaction.rollback();
@@ -363,15 +399,13 @@ export async function nodeInfo(c) {
     return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
 
   // Determine ASN: use submitted ASN for admin, otherwise use logged-in user's ASN
+  const isAdmin = await isUserAdmin(c);
   let peerAsn = Number(c.var.state.asn);
-  if (!nullOrEmpty(_asn) && typeof _asn === "number" && !isNaN(_asn)) {
-    const isAdmin = await isUserAdmin(c);
-    if (isAdmin) {
-      peerAsn = _asn;
-    }
+  if (isAdmin && !nullOrEmpty(_asn) && typeof _asn === "number" && !isNaN(_asn)) {
+    peerAsn = _asn;
   }
 
-  const [url, agentSecret] = await getRouterCbParams(c, routerUuid);
+  const [url, agentSecret] = await getRouterCbParams(c, routerUuid, null, !isAdmin);
   if (!url || !agentSecret)
     return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
 
@@ -412,9 +446,9 @@ export async function nodeInfo(c) {
         `Calling router's callback failed: ${
           response
             ? `HTTP Status ${response.status}, Code: ${
-                response.data.code || "None"
+                response.data?.code ?? "None"
               }${
-                response.data.message
+                response.data?.message
                   ? `, Message: ${response.data.message}`
                   : ""
               }`
@@ -422,6 +456,11 @@ export async function nodeInfo(c) {
         }`
       );
     return makeResponse(c, RESPONSE_CODE.ROUTER_OPERATION_FAILED);
+  }
+  // Cache authoritative direct physical interface name returned by the agent
+  const directIf = response.data.data?.directLocalIps?.defaultInterface;
+  if (typeof directIf === "string" && DIRECT_IFACE_REGEX.test(directIf) && directIf !== "." && directIf !== "..") {
+    await c.var.app.redis.setDataEx(`router:${routerUuid}:directInterface`, directIf, 3600);
   }
   return makeResponse(c, RESPONSE_CODE.OK, response.data.data);
 }
@@ -485,7 +524,7 @@ export async function setPeeringSession(c, modify = false) {
     nullOrEmpty(_data) ||
     !Array.isArray(_extensions) ||
     _extensions.some((e) => typeof e !== "string") ||
-    (modify && nullOrEmpty(_sessionUuid))
+    (modify && (nullOrEmpty(_sessionUuid) || typeof _sessionUuid !== "string"))
   ) {
     return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
   }
@@ -522,7 +561,7 @@ export async function setPeeringSession(c, modify = false) {
   if (
     nullOrEmpty(_mtu) ||
     typeof _mtu !== "number" ||
-    isNaN(_mtu) ||
+    !Number.isInteger(_mtu) ||
     _mtu < 1280 ||
     _mtu > 9999
   ) {
@@ -552,27 +591,21 @@ export async function setPeeringSession(c, modify = false) {
   }
 
   if (!nullOrEmpty(_endpoint)) {
-    try {
-      if (
-        _endpoint.indexOf(":") === -1 &&
-        _type !== "gre" &&
-        _type !== "ip6gre" &&
-        _type !== "direct"
-      )
-        throw new Error("Invalid endpoint");
+    _endpoint = _endpoint.trim();
+    if (_endpoint !== "") {
       if (_type === "gre") {
-        if (!IPV4_REGEX.test(_endpoint)) throw new Error("Invalid endpoint");
+        if (!IPV4_REGEX.test(_endpoint)) return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
       } else if (_type === "ip6gre") {
-        if (!IPV6_REGEX.test(_endpoint)) throw new Error("Invalid endpoint");
+        if (!IPV6_REGEX.test(_endpoint)) return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
       } else if (_type === "direct") {
-        if (!IPV4_REGEX.test(_endpoint) && !IPV6_REGEX.test(_endpoint))
-          throw new Error("Invalid endpoint");
+        if (!IPV4_REGEX.test(_endpoint) && !IPV6_REGEX.test(_endpoint)) {
+          return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+        }
       } else {
-        const url = new URL(`https://${_endpoint}`);
-        _endpoint = url.host;
+        const parsed = parseHostPortEndpoint(_endpoint);
+        if (!parsed) return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+        _endpoint = parsed;
       }
-    } catch {
-      return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
     }
   }
 
@@ -581,12 +614,17 @@ export async function setPeeringSession(c, modify = false) {
     const [url, agentSecret] = await getRouterCbParams(
       c,
       routerUuid,
-      transaction
+      transaction,
+      !isAdmin
     );
     if (!url || !agentSecret) {
       await transaction.rollback();
       return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
     }
+
+    const routerWhere = { uuid: routerUuid };
+    if (!isAdmin) routerWhere.public = true;
+    if (!modify && !isAdmin) routerWhere.open_peering = true;
 
     const routerQuery = await c.var.app.models.routers.findOne({
       attributes: [
@@ -599,11 +637,7 @@ export async function setPeeringSession(c, modify = false) {
         "extensions",
         "allowed_policies"
       ],
-      where: {
-        uuid: routerUuid,
-        public: true,
-        open_peering: true,
-      },
+      where: routerWhere,
       transaction,
     });
 
@@ -616,17 +650,15 @@ export async function setPeeringSession(c, modify = false) {
     let extensions = [];
     try {
       extensions = _extensions;
-      const typeExist = JSON.parse(routerQuery.dataValues.link_types).some(
-        (type) => type === _type
-      );
-      const policyAllowed = JSON.parse(routerQuery.dataValues.allowed_policies).some(
-        (policy) => policy === _policy
-      );
+      const allowedTypes = JSON.parse(routerQuery.dataValues.link_types || "[]");
+      const allowedPolicies = JSON.parse(routerQuery.dataValues.allowed_policies || "[]");
+      const allowedExtensions = JSON.parse(routerQuery.dataValues.extensions || "[]");
+      const typeExist = Array.isArray(allowedTypes) && allowedTypes.includes(_type);
+      const policyAllowed = Array.isArray(allowedPolicies) && allowedPolicies.includes(_policy);
       const extensionExist =
         extensions.length === 0 ||
-        extensions.some((_e) =>
-          JSON.parse(routerQuery.dataValues.extensions).some((e) => e === _e)
-        );
+        (Array.isArray(allowedExtensions) &&
+          extensions.every((_e) => allowedExtensions.includes(_e)));
       if (!typeExist || !policyAllowed || !extensionExist) {
         await transaction.rollback();
         return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
@@ -638,99 +670,138 @@ export async function setPeeringSession(c, modify = false) {
     }
 
     // Check whether the router is available to add a new session or modify existing one
-    if (
-      routerQuery &&
-      (modify || routerQuery.dataValues.session_capacity > 0)
-    ) {
-      const capacity = routerQuery.dataValues.session_capacity;
-      const routerSessionCount = await c.var.app.models.bgpSessions.count({
-        where: {
-          router: routerUuid,
-        },
-        transaction,
-      });
+    if (!modify && routerQuery.dataValues.session_capacity <= 0) {
+      await transaction.rollback();
+      return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
+    }
 
-      // router is open and has enough capacity for new peerings or modify existing one
-      if (modify || capacity - routerSessionCount > 0) {
-        let ifname = "";
-        let session = null;
-        let sessionUuid = _sessionUuid; // Use existing UUID for modify
-        const peerAsn = isAdmin ? _asn : Number(c.var.state.asn);
-        if (modify) {
-          session = await getBgpSession(c, _sessionUuid, transaction);
-          if (!session) {
-            await transaction.rollback();
-            return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
-          }
-          if (!canSessionBeModified(session.status)) {
-            await transaction.rollback();
-            return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
-          }
-          ifname = session.interface.replace(/-/g, '_');
-        } else {
-          // Generate UUID for new session
-          sessionUuid = randomUUID();
+    const capacity = routerQuery.dataValues.session_capacity;
+    const routerSessionCount = await c.var.app.models.bgpSessions.count({
+      where: {
+        router: routerUuid,
+      },
+      transaction,
+    });
 
-          if (_type === "direct" && _data && _data.directLocalIps && _data.directLocalIps.defaultInterface) {
-            // Direct Ethernet: use the physical interface name from agent passthrough
-            ifname = _data.directLocalIps.defaultInterface;
-          } else {
-            // Extract last 6 characters of UUID for interface naming (15 char limit)
-            // Use underscore instead of dash for BIRD compatibility
-            const uuidSuffix = sessionUuid.slice(-6);
-            const asnSuffix = (peerAsn % 100000).toString();
-            ifname = `as${asnSuffix}_${uuidSuffix}`;
-          }
+    if (!modify && capacity - routerSessionCount <= 0) {
+      await transaction.rollback();
+      return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
+    }
 
-          // Check if the session with specific ifname already exists
-          const checkIfNameExist = async (interfaceName) => {
-            const ifNameCount = await c.var.app.models.bgpSessions.count({
-              where: {
-                router: routerUuid,
-                asn: peerAsn,
-                interface: interfaceName,
-              },
-              transaction,
-            });
-            return ifNameCount !== 0;
-          };
-
-          // UUID collision is extremely unlikely, but check anyway
-          if (await checkIfNameExist(ifname)) {
-            await transaction.rollback();
-            return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
-          }
-        }
-
-        const options = {
-          uuid: sessionUuid, // Use the pre-generated or existing UUID
-          router: routerUuid,
-          asn: peerAsn,
-          status: routerQuery.dataValues.auto_peering
-            ? PEERING_STATUS.QUEUED_FOR_SETUP
-            : PEERING_STATUS.PENDING_APPROVAL,
-          ipv4: _ipv4 || null,
-          ipv6: _ipv6 || null,
-          ipv6LinkLocal: _ipv6_link_local || null,
-          type: _type,
-          extensions: JSON.stringify(extensions),
-          interface: ifname,
-          endpoint: _endpoint || null,
-          credential: _credential || null,
-          data: JSON.stringify(_data),
-          mtu: _mtu,
-          policy: _policy,
-          lastError: null,
-        };
-        if (modify && _sessionUuid) {
-          await c.var.app.models.bgpSessions.update(
-            options,
-            { where: { uuid: _sessionUuid }, transaction }
-          );
-        } else {
-          await c.var.app.models.bgpSessions.create(options, { transaction });
-        }
+    // router is open and has enough capacity for new peerings or modify existing one
+    let ifname = "";
+    let session = null;
+    let sessionUuid = _sessionUuid; // Use existing UUID for modify
+    const peerAsn = isAdmin ? _asn : Number(c.var.state.asn);
+    if (modify) {
+      session = await getBgpSession(c, _sessionUuid, transaction);
+      if (!session) {
+        await transaction.rollback();
+        return makeResponse(c, RESPONSE_CODE.NOT_FOUND);
       }
+      // Enforce session ownership and router immutability (fixes modify IDOR)
+      if (!isAdmin && session.asn !== Number(c.var.state.asn)) {
+        await transaction.rollback();
+        return makeResponse(c, RESPONSE_CODE.NOT_FOUND);
+      }
+      if (session.router !== routerUuid) {
+        await transaction.rollback();
+        return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+      }
+      if (!isAdmin && !canSessionBeModified(session.status)) {
+        await transaction.rollback();
+        return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+      }
+      // Preserve physical interface name verbatim for direct Ethernet (e.g. br-dn42)
+      ifname = _type === "direct" ? session.interface : session.interface.replace(/-/g, "_");
+    } else {
+      // Generate UUID for new session
+      sessionUuid = randomUUID();
+
+      if (_type === "direct") {
+        // Never trust client-supplied interface names: use agent-cached defaultInterface
+        let verifiedDirectIf = await c.var.app.redis.getData(
+          `router:${routerUuid}:directInterface`
+        );
+        if (!verifiedDirectIf) {
+          // Cache miss: fetch authoritative directLocalIps directly from the agent
+          const salt = await bcryptGenSalt();
+          const token = await bcryptGenHash(`${agentSecret}${routerUuid}`, salt);
+          const agentResp = await c.var.app.fetch.post(
+            `${url}/info`,
+            { asn: peerAsn, existingSessionCount: 0, data: { linkType: "direct", bgpExtensions: extensions } },
+            "json",
+            { headers: { [AUTHORIZATION_HEADER]: `Bearer ${token}` } }
+          );
+          const candidate = agentResp?.status === 200 ? agentResp.data?.data?.directLocalIps?.defaultInterface : null;
+          if (typeof candidate === "string" && DIRECT_IFACE_REGEX.test(candidate) && candidate !== "." && candidate !== "..") {
+            verifiedDirectIf = candidate;
+            await c.var.app.redis.setDataEx(`router:${routerUuid}:directInterface`, verifiedDirectIf, 3600);
+          }
+        }
+        if (typeof verifiedDirectIf === "string" && DIRECT_IFACE_REGEX.test(verifiedDirectIf) && verifiedDirectIf !== "." && verifiedDirectIf !== "..") {
+          ifname = verifiedDirectIf;
+        } else {
+          await transaction.rollback();
+          return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
+        }
+      } else {
+        // Extract last 6 characters of UUID for interface naming (15 char limit)
+        // Use underscore instead of dash for BIRD compatibility
+        const uuidSuffix = sessionUuid.slice(-6);
+        const asnSuffix = (peerAsn % 100000).toString();
+        ifname = `as${asnSuffix}_${uuidSuffix}`;
+      }
+
+      // Check if the session with specific ifname already exists
+      const checkIfNameExist = async (interfaceName) => {
+        const ifNameCount = await c.var.app.models.bgpSessions.count({
+          where: {
+            router: routerUuid,
+            asn: peerAsn,
+            interface: interfaceName,
+          },
+          transaction,
+        });
+        return ifNameCount !== 0;
+      };
+
+      // UUID collision is extremely unlikely, but check anyway
+      if (await checkIfNameExist(ifname)) {
+        await transaction.rollback();
+        return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
+      }
+    }
+
+    const options = {
+      uuid: sessionUuid, // Use the pre-generated or existing UUID
+      router: routerUuid,
+      asn: peerAsn,
+      status: routerQuery.dataValues.auto_peering
+        ? PEERING_STATUS.QUEUED_FOR_SETUP
+        : PEERING_STATUS.PENDING_APPROVAL,
+      ipv4: _ipv4 || null,
+      ipv6: _ipv6 || null,
+      ipv6LinkLocal: _ipv6_link_local || null,
+      type: _type,
+      extensions: JSON.stringify(extensions),
+      interface: ifname,
+      endpoint: _endpoint || null,
+      credential: _credential || null,
+      data: JSON.stringify(_data),
+      mtu: _mtu,
+      policy: _policy,
+      lastError: null,
+    };
+    if (modify && _sessionUuid) {
+      const updateWhere = { uuid: _sessionUuid, router: routerUuid };
+      if (!isAdmin) updateWhere.asn = peerAsn;
+      await c.var.app.models.bgpSessions.update(
+        options,
+        { where: updateWhere, transaction }
+      );
+    } else {
+      await c.var.app.models.bgpSessions.create(options, { transaction });
     }
 
     await transaction.commit();
@@ -800,10 +871,14 @@ export async function deleteDbSession(c, sessionUuid) {
 }
 
 export async function modifyDbSessionStatus(c, sessionUuid, status, lastError) {
+  const truncatedError =
+    typeof lastError === "string" && lastError.length > 255
+      ? lastError.slice(0, 255)
+      : lastError || null;
   await c.var.app.models.bgpSessions.update(
     {
       status,
-      lastError: lastError || null,
+      lastError: truncatedError,
     },
     { where: { uuid: sessionUuid } }
   );
@@ -830,9 +905,9 @@ export async function requestAgentToSync(c, url, agentSecret, routerUuid) {
         `Calling router's callback failed: ${
           response
             ? `HTTP Status ${response.status}, Code: ${
-                response.data.code || "None"
+                response.data?.code ?? "None"
               }${
-                response.data.message
+                response.data?.message
                   ? `, Message: ${response.data.message}`
                   : ""
               }`

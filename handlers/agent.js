@@ -12,6 +12,7 @@ Licensed under the GNU General Public License v3.0.
 See the LICENSE file in the project root for details.
 *******************************************************************
 */
+import { randomUUID } from "crypto";
 import { bcryptCompare } from "../common/helper.js";
 import { makeResponse, RESPONSE_CODE } from "../common/packet.js";
 import {
@@ -57,13 +58,16 @@ export default async function (c) {
 
   switch (action) {
     case "report":
+      if (c.req.method !== "POST") return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
       return await report(c, router);
     case "heartbeat":
+      if (c.req.method !== "POST") return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
       return await heartbeat(c, router);
     case "sessions":
       return await sessions(c, router);
     case "modify":
-      return await modify(c);
+      if (c.req.method !== "POST") return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+      return await modify(c, router);
     case "probe":
       return await probeSummary(c, router);
     default:
@@ -78,6 +82,7 @@ async function sessions(c, router) {
       attributes: [
         "uuid",
         "asn",
+        "router",
         "status",
         "ipv4",
         "ipv6",
@@ -130,7 +135,7 @@ async function sessions(c, router) {
 
 async function heartbeat(c, router) {
   const { version, kernel, loadAvg, uptime, rs, tx, rx, tcp, udp, timestamp } =
-    c.var.body;
+    c.var.body || {};
   return makeResponse(
     c,
     (await c.var.app.redis.setData(`router:${router}`, {
@@ -173,26 +178,31 @@ async function probeSummary(c, router) {
   }
 }
 
-async function modify(c) {
-  const { status, session, lastError } = c.var.body;
+async function modify(c, router) {
+  const { status, session, lastError } = c.var.body || {};
   const sessionUuid = session;
   if (
     status === undefined ||
     status === null ||
     isNaN(status) ||
     !Object.values(PEERING_STATUS).includes(status) ||
-    !sessionUuid
+    !sessionUuid ||
+    typeof sessionUuid !== "string"
   ) {
     return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
   }
 
   try {
     const currentSession = await getBgpSession(c, sessionUuid);
-    if (!currentSession) return makeResponse(c, RESPONSE_CODE.NOT_FOUND);
+    if (!currentSession || currentSession.router !== router) {
+      return makeResponse(c, RESPONSE_CODE.NOT_FOUND);
+    }
 
     const [url, agentSecret] = await getRouterCbParams(
       c,
-      currentSession.router
+      currentSession.router,
+      null,
+      false
     );
     if (!url || !agentSecret) {
       return makeResponse(c, RESPONSE_CODE.ROUTER_OPERATION_FAILED);
@@ -202,8 +212,9 @@ async function modify(c) {
       await Promise.allSettled([
         deleteDbSession(c, sessionUuid),
         deleteProbeEntries(c, sessionUuid),
-        c.var.app.redis.deleteData(`session:${sessionUuid}`)
-      ]);;
+        c.var.app.redis.deleteData(`session:${sessionUuid}`),
+        c.var.app.redis.removeEnumSession(`enum:${currentSession.asn}`, sessionUuid),
+      ]);
     } else {
       await modifyDbSessionStatus(c, sessionUuid, status, lastError || null);
     }
@@ -222,8 +233,29 @@ async function modify(c) {
   return makeResponse(c, RESPONSE_CODE.OK);
 }
 
+// Parse BIRD LG "since" field which may contain trailing info text
+// e.g. "2026-08-24 17:18:08 Established" or "17:18:08.962 Established"
+function parseLgSinceAndInfo(rawSince, rawInfo) {
+  let since = "";
+  let info = typeof rawInfo === "string" ? rawInfo.trim() : "";
+  if (typeof rawSince === "string" && rawSince.trim()) {
+    const trimmed = rawSince.trim();
+    const isoLong = trimmed.match(/^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?)(?:\s+(.*))?$/);
+    if (isoLong) {
+      since = isoLong[1];
+      if (!info && isoLong[2]) info = isoLong[2].trim();
+    } else {
+      const parts = trimmed.split(/\s+/);
+      since = parts[0] || "";
+      const rest = parts.slice(1).join(" ").trim();
+      if (!info && rest) info = rest;
+    }
+  }
+  return { since, info };
+}
+
 async function report(c, router) {
-  const { metrics } = c.var.body;
+  const { metrics } = c.var.body || {};
   if (!metrics || !Array.isArray(metrics)) {
     return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
   }
@@ -237,8 +269,41 @@ async function report(c, router) {
     const enumMap = new Map();
     const redis = c.var.app.redis.getInstance();
 
-    // Filter out metrics without UUID
-    const validMetrics = metrics.filter((metric) => metric.uuid);
+    // Filter out malformed metrics without UUID
+    const validMetrics = metrics.filter(
+      (metric) => metric && typeof metric === "object" && metric.uuid
+    );
+
+    // Fetch BGP state enrichment from agent's /lg/protocols BEFORE persisting so
+    // fresh state is written atomically under lock and never frozen by stale cache.
+    const protoMap = new Map();
+    const needsBgpEnrichment = validMetrics.some(
+      (m) => Array.isArray(m.bgp) && m.bgp.some((b) => !b.state && !b.info)
+    );
+    if (needsBgpEnrichment) {
+      try {
+        const [cbUrl] = await getRouterCbParams(c, router, null, false);
+        if (cbUrl) {
+          const resp = await c.var.app.fetch.get(
+            `${cbUrl}/lg/protocols`,
+            "json"
+          );
+          const protocols =
+            resp?.status === 200
+              ? resp.data?.data?.protocols || resp.data?.protocols || []
+              : [];
+          if (Array.isArray(protocols)) {
+            for (const p of protocols) {
+              if (p && p.name) protoMap.set(p.name, p);
+            }
+          }
+        }
+      } catch (enrichErr) {
+        c.var.app.logger
+          .getLogger("fetch")
+          .error(`BGP state enrichment failed for router ${router}: ${enrichErr}`);
+      }
+    }
 
     // Process metrics in batches using Promise.allSettled
     const BATCH_SIZE = 10; // Process 10 metrics concurrently per batch
@@ -248,13 +313,14 @@ async function report(c, router) {
       const batch = validMetrics.slice(i, i + BATCH_SIZE);
       const batchPromises = batch.map(async (metric) => {
         const lockKey = `lock:${metric.uuid}`;
+        const lockToken = randomUUID();
         const sessionKey = `session:${metric.uuid}`;
 
         // Try to acquire lock with 10s timeout
         try {
           const lockAcquired = await redis.set(
             lockKey,
-            "1",
+            lockToken,
             "PX",
             lockTimeout,
             "NX"
@@ -282,77 +348,101 @@ async function report(c, router) {
           // Get existing data from Redis
           const existingData = await c.var.app.redis.getData(sessionKey);
 
+          const resolvedBgpEntries = Array.isArray(metric.bgp)
+            ? metric.bgp.map((entry) => {
+                const existingBgp =
+                  existingData?.bgp?.find((e) => e.name === entry.name) || {};
+                const hasFreshAgentState = Boolean(entry.state || entry.info);
+                let resolvedState = entry.state || "";
+                let resolvedInfo = entry.info || "";
+                let resolvedSince = entry.since || "";
+
+                if (!hasFreshAgentState) {
+                  const proto = protoMap.get(entry.name);
+                  if (proto) {
+                    resolvedState = proto.state || "";
+                    const parsed = parseLgSinceAndInfo(proto.since, proto.info);
+                    resolvedSince = parsed.since;
+                    resolvedInfo = parsed.info;
+                  } else {
+                    // Only fall back to cached values if neither agent nor LG provided state
+                    resolvedState = existingBgp.state || "";
+                    resolvedInfo = existingBgp.info || "";
+                    resolvedSince = existingBgp.since || "";
+                  }
+                }
+
+                return {
+                  name: entry.name || "",
+                  state: resolvedState,
+                  info: resolvedInfo,
+                  type: entry.type || "",
+                  since: resolvedSince,
+                  routes: {
+                    ipv4: {
+                      imported: {
+                        current: entry.routes?.ipv4?.imported?.current || 0,
+                        metric:
+                          entry.type === "ipv6"
+                            ? []
+                            : appendToMetricArray(
+                                maxRecordsToKeep,
+                                existingBgp.routes?.ipv4?.imported?.metric || [],
+                                metric.timestamp,
+                                entry.routes?.ipv4?.imported?.current || 0
+                              ),
+                      },
+                      exported: {
+                        current: entry.routes?.ipv4?.exported?.current || 0,
+                        metric:
+                          entry.type === "ipv6"
+                            ? []
+                            : appendToMetricArray(
+                                maxRecordsToKeep,
+                                existingBgp.routes?.ipv4?.exported?.metric || [],
+                                metric.timestamp,
+                                entry.routes?.ipv4?.exported?.current || 0
+                              ),
+                      },
+                    },
+                    ipv6: {
+                      imported: {
+                        current: entry.routes?.ipv6?.imported?.current || 0,
+                        metric:
+                          entry.type === "ipv4"
+                            ? []
+                            : appendToMetricArray(
+                                maxRecordsToKeep,
+                                existingBgp.routes?.ipv6?.imported?.metric || [],
+                                metric.timestamp,
+                                entry.routes?.ipv6?.imported?.current || 0
+                              ),
+                      },
+                      exported: {
+                        current: entry.routes?.ipv6?.exported?.current || 0,
+                        metric:
+                          entry.type === "ipv4"
+                            ? []
+                            : appendToMetricArray(
+                                maxRecordsToKeep,
+                                existingBgp.routes?.ipv6?.exported?.metric || [],
+                                metric.timestamp,
+                                entry.routes?.ipv6?.exported?.current || 0
+                              ),
+                      },
+                    },
+                  },
+                };
+              })
+            : undefined;
+
           // Build new metric entry with current values only from client
           const newMetricData = {
             uuid: metric.uuid || "",
             asn: metric.asn || 0,
             timestamp: metric.timestamp || 0,
             router: router || "",
-            bgp: metric.bgp?.map((entry) => {
-              const existingBgp =
-                existingData?.bgp?.find((e) => e.name === entry.name) || {};
-              return {
-                name: entry.name || "",
-                state: entry.state || existingBgp.state || "",
-                info: entry.info || existingBgp.info || "",
-                type: entry.type || "",
-                since: entry.since || existingBgp.since || "",
-                routes: {
-                  ipv4: {
-                    imported: {
-                      current: entry.routes?.ipv4?.imported?.current || 0,
-                      metric:
-                        entry.type === "ipv6"
-                          ? []
-                          : appendToMetricArray(
-                              maxRecordsToKeep,
-                              existingBgp.routes?.ipv4?.imported?.metric || [],
-                              metric.timestamp,
-                              entry.routes?.ipv4?.imported?.current || 0
-                            ),
-                    },
-                    exported: {
-                      current: entry.routes?.ipv4?.exported?.current || 0,
-                      metric:
-                        entry.type === "ipv6"
-                          ? []
-                          : appendToMetricArray(
-                              maxRecordsToKeep,
-                              existingBgp.routes?.ipv4?.exported?.metric || [],
-                              metric.timestamp,
-                              entry.routes?.ipv4?.exported?.current || 0
-                            ),
-                    },
-                  },
-                  ipv6: {
-                    imported: {
-                      current: entry.routes?.ipv6?.imported?.current || 0,
-                      metric:
-                        entry.type === "ipv4"
-                          ? []
-                          : appendToMetricArray(
-                              maxRecordsToKeep,
-                              existingBgp.routes?.ipv6?.imported?.metric || [],
-                              metric.timestamp,
-                              entry.routes?.ipv6?.imported?.current || 0
-                            ),
-                    },
-                    exported: {
-                      current: entry.routes?.ipv6?.exported?.current || 0,
-                      metric:
-                        entry.type === "ipv4"
-                          ? []
-                          : appendToMetricArray(
-                              maxRecordsToKeep,
-                              existingBgp.routes?.ipv6?.exported?.metric || [],
-                              metric.timestamp,
-                              entry.routes?.ipv6?.exported?.current || 0
-                            ),
-                    },
-                  },
-                },
-              };
-            }),
+            bgp: resolvedBgpEntries,
             interface: {
               ipv4: metric.interface?.ipv4 || "",
               ipv6: metric.interface?.ipv6 || "",
@@ -401,32 +491,24 @@ async function report(c, router) {
               .error(`Failed to save session data for ${metric.uuid}`);
           }
 
-          // Collect enum data for this ASN
+          // Collect enum data for this ASN using resolved/enriched BGP state
           if (!enumMap.has(metric.asn)) enumMap.set(metric.asn, {});
           const asnPeers = enumMap.get(metric.asn);
           if (asnPeers) {
             asnPeers[metric.uuid] =
-              metric.bgp?.map((entry) => {
-                return {
-                  name: entry.name || "",
-                  state: entry.state || "",
-                  info: entry.info || "",
-                  type: entry.type || "",
-                  since: entry.since || "",
-                };
-              }) || [];
+              resolvedBgpEntries?.map((entry) => ({
+                name: entry.name,
+                state: entry.state,
+                info: entry.info,
+                type: entry.type,
+                since: entry.since,
+              })) || [];
           }
 
           return { status: "fulfilled", uuid: metric.uuid };
         } finally {
-          // Always release the lock
-          try {
-            await redis.del(lockKey);
-          } catch (err) {
-            c.var.app.logger
-              .getLogger("app")
-              .error(`Error releasing lock for key ${lockKey}:`, err);
-          }
+          // Release lock only if we still own it
+          await c.var.app.redis.releaseLock(lockKey, lockToken);
         }
       });
 
@@ -458,7 +540,7 @@ async function report(c, router) {
       }
     });
 
-    // Update enum data for each ASN using defined command (batched concurrent)
+    // Update enum data for each ASN atomically using mergeEnum (batched concurrent)
     if (enumMap.size > 0) {
       const enumEntries = Array.from(enumMap.entries());
       const allEnumResults = [];
@@ -491,94 +573,6 @@ async function report(c, router) {
             );
         }
       });
-    }
-
-    // Enrich BGP state from agent's /lg/protocols if agent didn't provide it
-    const needsBgpEnrichment = validMetrics.some(
-      (m) => m.bgp?.some((b) => !b.state && !b.info)
-    );
-    if (needsBgpEnrichment) {
-      try {
-        const [cbUrl] = await getRouterCbParams(c, router);
-        if (cbUrl) {
-          const resp = await c.var.app.fetch.get(
-            `${cbUrl}/lg/protocols`,
-            "json"
-          );
-          const protocols =
-            resp?.status === 200
-              ? resp.data?.data?.protocols || resp.data?.protocols || []
-              : [];
-          const protoMap = new Map();
-          if (Array.isArray(protocols)) {
-            for (const p of protocols) {
-              if (p.name) protoMap.set(p.name, p);
-            }
-          }
-
-          if (protoMap.size > 0) {
-            for (const metric of validMetrics) {
-              if (!metric.bgp?.length) continue;
-              const sessionKey = `session:${metric.uuid}`;
-              const existing = await c.var.app.redis.getData(sessionKey);
-              if (!existing?.bgp?.length) continue;
-
-              let changed = false;
-              for (const bgp of existing.bgp) {
-                if (bgp.state && bgp.info) continue;
-                const proto = protoMap.get(bgp.name);
-                if (proto) {
-                  if (!bgp.state && proto.state) { bgp.state = proto.state; changed = true; }
-                  // LG since format: "17:18:08.962 Established" — split into since + info
-                  if (proto.since && typeof proto.since === 'string') {
-                    const parts = proto.since.split(/\s+/);
-                    const ts = parts[0] || '';
-                    const stateText = parts.slice(1).join(' ') || '';
-                    if (!bgp.since && ts) { bgp.since = ts; changed = true; }
-                    if (!bgp.info && stateText) { bgp.info = stateText; changed = true; }
-                  }
-                  if (!bgp.info && proto.info) { bgp.info = proto.info; changed = true; }
-                }
-              }
-              if (changed) {
-                await c.var.app.redis.setData(sessionKey, existing);
-              }
-            }
-
-            // Also update enum data with enriched BGP state
-            for (const metric of validMetrics) {
-              if (!metric.bgp?.length || !metric.asn) continue;
-              const enumKey = `enum:${metric.asn}`;
-              const enumData = await c.var.app.redis.getData(enumKey);
-              if (!enumData) continue;
-              let enumChanged = false;
-              const peerUuid = metric.uuid;
-              const peerBgp = enumData[peerUuid];
-              if (Array.isArray(peerBgp)) {
-                for (const bgp of peerBgp) {
-                  const proto = protoMap.get(bgp.name);
-                  if (proto) {
-                    if (!bgp.state && proto.state) { bgp.state = proto.state; enumChanged = true; }
-                    if (proto.since && typeof proto.since === 'string') {
-                      const parts = proto.since.split(/\s+/);
-                      const stateText = parts.slice(1).join(' ') || '';
-                      if (!bgp.info && stateText) { bgp.info = stateText; enumChanged = true; }
-                    }
-                    if (!bgp.info && proto.info) { bgp.info = proto.info; enumChanged = true; }
-                  }
-                }
-              }
-              if (enumChanged) {
-                await c.var.app.redis.setData(enumKey, enumData);
-              }
-            }
-          }
-        }
-      } catch (enrichErr) {
-        c.var.app.logger
-          .getLogger("fetch")
-          .error(`BGP state enrichment failed for router ${router}: ${enrichErr}`);
-      }
     }
   } catch (error) {
     c.var.app.logger
