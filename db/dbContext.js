@@ -58,6 +58,12 @@ export async function useDbContext(app, dbSettings) {
 
   try {
     await sequelize.sync({ alter: dbSettings.alter || false });
+  } catch (error) {
+    dbLogger.error(error);
+    throw error;
+  }
+
+  try {
     await models.settings.bulkCreate(
       [
         { key: "NET_NAME", value: "iEdon.dn42" },
@@ -72,8 +78,9 @@ export async function useDbContext(app, dbSettings) {
       { ignoreDuplicates: true }
     );
   } catch (error) {
-    if (dbSettings.logging && error.name !== "SequelizeUniqueConstraintError") {
+    if (error.name !== "SequelizeUniqueConstraintError") {
       dbLogger.error(error);
+      throw error;
     }
   }
 

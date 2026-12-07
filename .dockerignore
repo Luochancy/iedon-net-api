@@ -17,4 +17,3 @@ coverage*
 config.default.js
 peerapi.service
 logs
-bun.lockb

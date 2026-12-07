@@ -20,6 +20,11 @@ services:
     network_mode: host
     volumes:
       - redis_peerhub_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   peerhub-api:
     build:
@@ -29,7 +34,8 @@ services:
     restart: unless-stopped
     network_mode: host
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
     volumes:
       - ./config.js:/usr/src/app/config.js
       - ./auth42-cred:/data/auth42-cred

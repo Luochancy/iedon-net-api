@@ -45,9 +45,9 @@ const app = {
   ready: false
 };
 
-// Initialize routes and core middleware
-app.server.get('/reserve/otp', (c) => makeResponse(c, RESPONSE_CODE.OK, { otp: true }));
+// Initialize core middleware first so all routes (including /reserve/otp) receive security & CORS headers
 requestMiddleware(app, app.settings.tokenSettings);
+app.server.get('/reserve/otp', (c) => makeResponse(c, RESPONSE_CODE.OK, { otp: true }));
 registerRoutes(app);
 
 // Main async function to bootstrap the application
@@ -74,6 +74,7 @@ registerRoutes(app);
     app.ready = true;
   } catch (error) {
     console.error('Error during bootstrap: ', error);
+    process.exit(1);
   }
 })();
 

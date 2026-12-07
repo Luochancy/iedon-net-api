@@ -259,9 +259,7 @@ export default {
 
   // Configure CORS, preflight headers and custom headers here
   preflightHeaders: {
-    'Access-Control-Request-Method': 'POST',
-    'Access-Control-Request-Headers': 'X-PINGOTHER, Content-Type',
-    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Max-Age': '86400'
   },
 
