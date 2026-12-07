@@ -29,9 +29,14 @@ export default async function (c) {
     return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);
   }
 
-  const nextToken = await c.var.app.token.generateToken({
-    asn: c.var.state.asn
-  });
+  const payload = {
+    asn: c.var.state.asn,
+  };
+  if (typeof c.var.state.person === "string" && c.var.state.person.length > 0) {
+    payload.person = c.var.state.person;
+  }
+
+  const nextToken = await c.var.app.token.generateToken(payload);
 
   if (!nextToken) {
     return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);

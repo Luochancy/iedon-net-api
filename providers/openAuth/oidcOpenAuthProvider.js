@@ -38,22 +38,26 @@ export class OidcOpenAuthProvider extends DefaultOpenAuthProvider {
   }
 
   async authenticate(data) {
+    if (!data || typeof data !== 'object') return false;
     const { code, code_verifier } = data;
-    if (!code) return false;
+    if (!code || typeof code !== 'string') return false;
 
     try {
       // 1. Fetch discovery document
       const discovery = await this.getDiscovery();
 
       // 2. Exchange code for tokens
-      const body = new URLSearchParams({
+      const params = {
         grant_type: 'authorization_code',
         code,
         client_id: this.openAuthSettings.clientId,
         client_secret: this.openAuthSettings.clientSecret,
         redirect_uri: this.openAuthSettings.redirectUri,
-        code_verifier,
-      });
+      };
+      if (typeof code_verifier === 'string' && code_verifier) {
+        params.code_verifier = code_verifier;
+      }
+      const body = new URLSearchParams(params);
 
       const tokenResp = await fetch(discovery.token_endpoint, {
         method: 'POST',
@@ -81,20 +85,33 @@ export class OidcOpenAuthProvider extends DefaultOpenAuthProvider {
         audience: this.openAuthSettings.clientId,
       });
 
-      // 4. Extract DN42 claims
-      let asn = payload.dn42;
-      // dn42 claim may be a string/number or an object like { asn: 424242xxxx }
-      if (typeof asn === 'object' && asn !== null) {
-        asn = asn.asn || asn.number || asn.id || JSON.stringify(asn);
+      // 4. Extract DN42 claims (handle string, number, array, or object like { asn: 424242xxxx })
+      let rawAsn = payload.dn42;
+      if (Array.isArray(rawAsn)) {
+        rawAsn = rawAsn[0];
       }
-      if (!asn) {
-        const msg = 'OIDC id_token missing dn42 claim';
-        this.logger.error(msg);
+      if (typeof rawAsn === 'object' && rawAsn !== null) {
+        rawAsn = rawAsn.asn ?? rawAsn.number ?? rawAsn.id ?? null;
+      }
+      const asnStr = rawAsn !== undefined && rawAsn !== null
+        ? String(rawAsn).replace(/^AS/i, '').trim()
+        : '';
+      if (!/^\d+$/.test(asnStr)) {
+        this.logger.error('OIDC id_token missing valid dn42 ASN claim');
+        return false;
+      }
+
+      // Refuse blocklisted ASNs (e.g. operator NET_ASN) if configured
+      const notAllowed = Array.isArray(this.openAuthSettings.notAllowed)
+        ? this.openAuthSettings.notAllowed
+        : [];
+      if (notAllowed.some((blocked) => Number(blocked) === Number(asnStr))) {
+        this.logger.warn(`OIDC login denied for disallowed ASN ${asnStr}`);
         return false;
       }
 
       return {
-        asn: String(asn),
+        asn: asnStr,
         person: payload.name || payload.preferred_username || '',
         email: payload.email || '',
       };

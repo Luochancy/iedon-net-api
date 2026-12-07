@@ -31,9 +31,9 @@ export function requestMiddleware(app) {
       return handlePreflightRequest(c, app.settings.preflightHeaders);
     }
 
-  if (c.req.method === "GET" && isOtpReserveUrl(c.req.path, c.req.url)) {
-    return makeResponse(c, RESPONSE_CODE.OK, { otp: true });
-  }
+    if (c.req.method === "GET" && isOtpReserveUrl(c.req.path, c.req.url)) {
+      return makeResponse(c, RESPONSE_CODE.OK, { otp: true });
+    }
 
     if (c.req.method === "POST") {
       if (
@@ -52,7 +52,12 @@ export function requestMiddleware(app) {
     }
 
     if (isPublicUrl(c.req.path, c.req.url)) {
-      await next();
+      try {
+        await next();
+      } catch (error) {
+        app.logger.getLogger("app").error(error);
+        return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);
+      }
       return;
     }
 
@@ -109,10 +114,7 @@ function normalizePath(path) {
 function isOtpReserveUrl(path, url) {
   const normalizedPath = normalizePath(getRequestPath(path, url));
 
-  return (
-    normalizedPath === "/reserve/otp" ||
-    normalizedPath.endsWith("/reserve/otp")
-  );
+  return normalizedPath === "/reserve/otp";
 }
 
 function isPublicUrl(path, url) {

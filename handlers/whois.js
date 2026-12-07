@@ -13,7 +13,7 @@ import { makeResponse, RESPONSE_CODE } from "../common/packet.js";
 function parseWhois(whoisText) {
   if (!whoisText) return null;
   const lines = whoisText.split("\n");
-  const parsedData = {};
+  const parsedData = Object.create(null);
 
   lines.forEach((line) => {
     line = line.trim();

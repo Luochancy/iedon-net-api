@@ -14,7 +14,7 @@ See the LICENSE file in the project root for details.
 */
 import { DefaultOpenAuthProvider } from "./defaultOpenAuthProvider.js";
 import { readFile } from "fs";
-import { createVerify } from "crypto";
+import { createHash, createVerify } from "crypto";
 
 export class KioubitOpenAuthProvider extends DefaultOpenAuthProvider {
   constructor(app, openAuthSettings) {
@@ -31,14 +31,23 @@ export class KioubitOpenAuthProvider extends DefaultOpenAuthProvider {
     });
   }
 
-  authenticate(data) {
+  async authenticate(data) {
+    if (!data || typeof data !== "object") return false;
     const { params, signature } = data;
-    if (!this.isReady || !params || !signature) return false;
+    if (
+      !this.isReady ||
+      !params ||
+      typeof params !== "string" ||
+      !signature ||
+      typeof signature !== "string"
+    ) {
+      return false;
+    }
 
-    return this.verifyAuthToken(signature, params);
+    return await this.verifyAuthToken(signature, params);
   }
 
-  verifyAuthToken(signature, params) {
+  async verifyAuthToken(signature, params) {
     try {
       // Decode parameters
       const paramBuffer = Buffer.from(params, "base64");
@@ -46,7 +55,10 @@ export class KioubitOpenAuthProvider extends DefaultOpenAuthProvider {
 
       // Verify timestamp
       const currentTime = Math.floor(Date.now() / 1000);
-      if (Math.abs(userData.time - currentTime) > 60) return false;
+      const tokenTime = Number(userData.time);
+      if (!Number.isFinite(tokenTime) || Math.abs(tokenTime - currentTime) > 60) {
+        return false;
+      }
 
       // Verify domain
       if (userData.domain !== this.openAuthSettings.myDomain) return false;
@@ -63,10 +75,31 @@ export class KioubitOpenAuthProvider extends DefaultOpenAuthProvider {
       );
       if (!isValid) return false;
 
+      if (!userData.asn) return false;
+
       // If authenticated user is not allowed to use external open auth, just refuse the request
-      if (userData.asn) {
-        for (let i = 0; i < this.openAuthSettings.notAllowed.length; i++) {
-          if (this.openAuthSettings.notAllowed[i] === Number(userData.asn)) return false;
+      const notAllowed = Array.isArray(this.openAuthSettings.notAllowed)
+        ? this.openAuthSettings.notAllowed
+        : [];
+      for (let i = 0; i < notAllowed.length; i++) {
+        if (Number(notAllowed[i]) === Number(userData.asn)) return false;
+      }
+
+      // Enforce single-use replay protection within the validity window
+      const redis = this.app?.redis?.getInstance?.();
+      if (redis) {
+        const replayHash = createHash("sha256")
+          .update(params)
+          .update(":")
+          .update(signature)
+          .digest("hex");
+        const replayKey = `kioubit:nonce:${replayHash}`;
+        const stored = await redis.set(replayKey, "1", "EX", 130, "NX");
+        if (stored !== "OK") {
+          this.logger.warn(
+            `Rejected replayed Kioubit OpenAuth token for AS${userData.asn}.`
+          );
+          return false;
         }
       }
 

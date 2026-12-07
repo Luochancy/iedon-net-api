@@ -36,6 +36,14 @@ async function readTemplate(c) {
 // the separator is stripped again on input, the stored code stays ungrouped.
 const groupCode = (code) => String(code).replace(/(.{4})(?=.)/g, "$1 ");
 
+const escapeHtml = (str) =>
+  String(str ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+
 export async function sendAuthMail(c, to, person, code) {
   const template = await readTemplate(c);
   if (!template) return false;
@@ -44,7 +52,7 @@ export async function sendAuthMail(c, to, person, code) {
     .replaceAll("{{title}}", "LuocyNet DN42 Authentication")
     .replaceAll(
       "{{content}}",
-      `<p>Hi ${person},</p>
+      `<p>Hi ${escapeHtml(person)},</p>
       <p>您正在登录 Auto Peer 系统。<br />You are signing in to Auto Peer.</p>
       <p>您的验证码是：<br />Your verification code is:</p>
       <div class="code" style="font-size: 24px; letter-spacing: 4px; font-weight: bold;">${groupCode(

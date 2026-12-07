@@ -26,7 +26,7 @@ import {
   MAIL_REGEX,
 } from "../common/helper.js";
 import { spawn } from "child_process";
-import { randomUUID } from "crypto";
+import { randomUUID, timingSafeEqual } from "crypto";
 import { writeFile, unlink } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -107,13 +107,20 @@ const SupportedAuthType = {
 // signed but NOT encrypted. Keep the TTL in step with authHandler.stateSignOptions.
 const AUTH_STATE_TTL_SECONDS = 600; // 10 minutes
 const AUTH_STATE_MAX_ATTEMPTS = 5;
+const AUTH_REQUEST_LIMIT_WINDOW_SECONDS = 600; // 10 minutes
+const AUTH_REQUEST_LIMIT_MAX = 10;
+const PASSWORD_FAIL_LIMIT_WINDOW_SECONDS = 900; // 15 minutes
+const PASSWORD_FAIL_LIMIT_MAX = 10;
 
 const authStateKey = (stateId) => `authstate:${stateId}`;
 
 function checkAsn(asn) {
   if (nullOrEmpty(asn)) return false;
-  const _asn = Number(asn);
-  if (isNaN(_asn) || _asn < ASN_MIN || _asn > ASN_MAX) return false;
+  if (typeof asn === "boolean" || Array.isArray(asn)) return false;
+  const trimmed = String(asn).trim();
+  if (!/^\d+$/.test(trimmed)) return false;
+  const _asn = Number(trimmed);
+  if (!Number.isSafeInteger(_asn) || _asn <= ASN_MIN || _asn > ASN_MAX) return false;
   return true;
 }
 
@@ -130,7 +137,10 @@ async function queryAuthMethods(c, asn) {
   };
 
   const findAndAddAuthMethods = async (whoisData) => {
-    const person = whoisData.person?.trim() || "";
+    if (!whoisData || typeof whoisData !== "object") {
+      return { person: "", adminC: null, mntBy: null };
+    }
+    const person = typeof whoisData.person === "string" ? whoisData.person.trim() : "";
 
     const addAuthMethod = (type, data) => {
       addAuthMethods({
@@ -286,7 +296,7 @@ async function queryAuthMethods(c, asn) {
 async function query(c) {
   if (!checkAsn(c.var.body.asn))
     return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
-  const asn = String(c.var.body.asn).trim();
+  const asn = String(Number(String(c.var.body.asn).trim()));
 
   let { person, availableAuthMethods } = await queryAuthMethods(c, asn);
 
@@ -321,6 +331,7 @@ async function request(c) {
     typeof authState !== "string" ||
     nullOrEmpty(authMethod) ||
     typeof authMethod !== "number" ||
+    !Number.isInteger(authMethod) ||
     authMethod < 0
   ) {
     return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
@@ -332,7 +343,10 @@ async function request(c) {
       c.var.app.settings.authHandler.stateSignSecret,
       c.var.app.settings.authHandler.stateSignOptions
     );
-    if (authMethod >= authState.availableAuthMethods.length) {
+    if (
+      !Array.isArray(authState.availableAuthMethods) ||
+      authMethod >= authState.availableAuthMethods.length
+    ) {
       c.var.app.logger.getLogger("auth").error(
         `AS${authState.asn} - Requested auth method index ${authMethod} is out of range.`
       );
@@ -343,10 +357,26 @@ async function request(c) {
     return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
   }
 
-  for (let i = 0; i < authState.availableAuthMethods.length; i++) {
-    if (authState.availableAuthMethods[i].id === authMethod) {
-      authMethod = authState.availableAuthMethods[i];
-      break;
+  const matchedMethod = authState.availableAuthMethods.find((m) => m.id === authMethod);
+  if (!matchedMethod) {
+    return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+  }
+  authMethod = matchedMethod;
+
+  // Per-ASN request rate limiting to prevent unlimited stateId minting (password brute force / email bombing)
+  if (
+    authMethod.type === SupportedAuthType.PASSWORD ||
+    authMethod.type === SupportedAuthType.EMAIL
+  ) {
+    const reqCount = await c.var.app.redis.incrWithExpire(
+      `authreq:${authState.asn}:${authMethod.type}`,
+      AUTH_REQUEST_LIMIT_WINDOW_SECONDS
+    );
+    if (reqCount !== null && reqCount > AUTH_REQUEST_LIMIT_MAX) {
+      c.var.app.logger
+        .getLogger("auth")
+        .warn(`AS${authState.asn} - Auth request rate limit exceeded for type ${authMethod.type}.`);
+      return makeResponse(c, RESPONSE_CODE.SERVICE_UNAVAILABLE);
     }
   }
 
@@ -387,12 +417,19 @@ async function request(c) {
   // Send the mail only once the challenge is safely stored, otherwise the user
   // would receive a code that can never be redeemed.
   if (authMethod.type === SupportedAuthType.EMAIL) {
-    await sendAuthMail(
+    const mailSent = await sendAuthMail(
       c,
       authMethod.data,
       authState.person || authState.asn,
       code
     );
+    if (!mailSent) {
+      await c.var.app.redis.deleteData(authStateKey(stateId));
+      c.var.app.logger
+        .getLogger("auth")
+        .error(`AS${authState.asn} - Failed to send authentication email.`);
+      return makeResponse(c, RESPONSE_CODE.SERVICE_UNAVAILABLE);
+    }
   }
 
   try {
@@ -484,6 +521,16 @@ async function challenge(c) {
     authMethod = "password";
     if (nullOrEmpty(authData) || typeof authData !== "string")
       return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+
+    const pwFailKey = `authpwfail:${authState.asn}`;
+    const existingFails = Number(await c.var.app.redis.getInstance().get(pwFailKey)) || 0;
+    if (existingFails >= PASSWORD_FAIL_LIMIT_MAX) {
+      c.var.app.logger.getLogger("auth").warn(
+        `AS${authState.asn} - Password authentication temporarily locked due to repeated failures.`
+      );
+      return makeResponse(c, RESPONSE_CODE.SERVICE_UNAVAILABLE);
+    }
+
     const rawPassword = authData.trim();
     try {
       const hash = await c.var.app.models.peerPreferences.findOne({
@@ -492,12 +539,15 @@ async function challenge(c) {
           asn: Number(authState.asn),
         },
       });
-      if (await bcryptCompare(rawPassword, hash.dataValues.password))
+      if (hash?.dataValues?.password && (await bcryptCompare(rawPassword, hash.dataValues.password))) {
         authResult = true;
-      else
+        await c.var.app.redis.deleteData(pwFailKey);
+      } else {
+        await c.var.app.redis.incrWithExpire(pwFailKey, PASSWORD_FAIL_LIMIT_WINDOW_SECONDS);
         c.var.app.logger.getLogger("auth").debug(
           `AS${authState.asn} - Password authentication rejected.`
         );
+      }
     } catch (error) {
       c.var.app.logger.getLogger("app").error(error);
     }
@@ -505,11 +555,16 @@ async function challenge(c) {
     authMethod = "e-mail";
     if (nullOrEmpty(authData) || typeof authData !== "string")
       return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
-    if (authData.trim().toUpperCase() === code.toUpperCase()) authResult = true;
-    else
+    // Strip spaces so codes copied in grouped form ("ABCD EFGH") still match
+    const provided = Buffer.from(authData.replace(/\s+/g, "").toUpperCase(), "utf8");
+    const expected = Buffer.from(String(code || "").toUpperCase(), "utf8");
+    if (provided.length === expected.length && timingSafeEqual(provided, expected)) {
+      authResult = true;
+    } else {
       c.var.app.logger.getLogger("auth").debug(
         `AS${authState.asn} - Email verification code rejected.`
       );
+    }
   } else if (type === SupportedAuthType.PGP_ASCII_ARMORED_CLEAR_SIGN) {
     authMethod = "pgp";
     if (
@@ -522,33 +577,39 @@ async function challenge(c) {
       return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
     }
 
-    if (authData.signedMessage.indexOf(code) !== -1) {
-      try {
-        const publicKey = await openpgp.readKey({
-          armoredKey: authData.publicKey.trim(),
-        });
-        if (
-          publicKey.getFingerprint().toLowerCase() !==
-          authState.authMethod.data.toLowerCase()
-        )
-          throw new Error("Invalid public key");
+    try {
+      const publicKey = await openpgp.readKey({
+        armoredKey: authData.publicKey.trim(),
+      });
+      if (
+        publicKey.getFingerprint().toLowerCase() !==
+        authState.authMethod.data.toLowerCase()
+      )
+        throw new Error("Invalid public key");
 
-        const signedMessage = await openpgp.readCleartextMessage({
-          cleartextMessage: authData.signedMessage.trim(),
-        });
-        const { verified } = (
-          await openpgp.verify({
-            message: signedMessage,
-            verificationKeys: publicKey,
-          })
-        ).signatures[0];
-
-        authResult = await verified; // throws on invalid signature
-      } catch {
+      const signedMessage = await openpgp.readCleartextMessage({
+        cleartextMessage: authData.signedMessage.trim(),
+      });
+      const verification = await openpgp.verify({
+        message: signedMessage,
+        verificationKeys: publicKey,
+      });
+      if (!verification.signatures || verification.signatures.length === 0) {
+        throw new Error("Missing PGP signature");
+      }
+      const verified = await verification.signatures[0].verified; // throws on invalid signature
+      // Verify the challenge code against the cryptographically signed cleartext body ONLY
+      if (verified && String(verification.data).trim() === code) {
+        authResult = true;
+      } else {
         c.var.app.logger.getLogger("auth").debug(
-          `AS${authState.asn} - PGP signature verification rejected.`
+          `AS${authState.asn} - PGP signed payload did not match challenge.`
         );
       }
+    } catch {
+      c.var.app.logger.getLogger("auth").debug(
+        `AS${authState.asn} - PGP signature verification rejected.`
+      );
     }
   } else if (type === SupportedAuthType.SSH) {
     authMethod = "ssh";
@@ -561,9 +622,9 @@ async function challenge(c) {
     const namespace = "peerhub"; // must match the namespace the client signs with (-n peerhub)
     const principal = "peer@dn42"; // arbitrary identity; only needs to match -I and the allowed_signers line
 
-    // Write temp files for ssh-keygen. Use pid + timestamp to avoid collisions between concurrent requests.
+    // Write isolated temp files using CSPRNG UUID to eliminate concurrent collision/race
     const tmp = tmpdir();
-    const uniq = `${process.pid}_${Date.now()}`;
+    const uniq = randomUUID();
     const sigFile = join(tmp, `ssh_sig_${uniq}.sig`);
     const signersFile = join(tmp, `ssh_signers_${uniq}`);
 
@@ -574,8 +635,8 @@ async function challenge(c) {
       if (!keyType || !keyData) throw new Error("Invalid ssh public key format");
       const allowedSigners = `${principal} ${keyType} ${keyData}\n`;
 
-      await writeFile(sigFile, signature, "utf-8");
-      await writeFile(signersFile, allowedSigners, "utf-8");
+      await writeFile(sigFile, signature, { encoding: "utf-8", mode: 0o600 });
+      await writeFile(signersFile, allowedSigners, { encoding: "utf-8", mode: 0o600 });
 
       const sshKeygenPath = c.var.app.settings.authHandler.sshKeygenPath || "ssh-keygen";
       const verifyProc = spawn(sshKeygenPath, [
@@ -643,8 +704,8 @@ function parseWhois(whoisText) {
   // Split the WHOIS text by new lines
   const lines = whoisText.split("\n");
 
-  // Initialize an object to store the parsed data
-  const parsedData = {};
+  // Initialize a null-prototype object to avoid Object.prototype key collisions
+  const parsedData = Object.create(null);
 
   // Iterate through each line
   lines.forEach((line) => {
@@ -679,10 +740,15 @@ function parseWhois(whoisText) {
 
 async function open(c) {
   const type = c.var.body.type;
-  if (!type) return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+  if (!type || typeof type !== "string") return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
 
+  if (!Object.hasOwn(c.var.app.openAuthProviders, type)) {
+    return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+  }
   const authProvider = c.var.app.openAuthProviders[type];
-  if (!authProvider) return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+  if (!authProvider || typeof authProvider.authenticate !== "function") {
+    return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+  }
 
   let token = "";
   let asn = 0;
@@ -690,12 +756,13 @@ async function open(c) {
   let _person = "";
   let _email = "";
   const result = await authProvider.authenticate(c.var.body.data);
-  if (result) {
-    asn = Number(result.asn.trim()) || 0;
+  if (result && result.asn !== undefined && result.asn !== null) {
+    const normalizedAsn = String(result.asn).replace(/^AS/i, "").trim();
+    asn = checkAsn(normalizedAsn) ? Number(normalizedAsn) : 0;
     if (!asn) {
       c.var.app.logger
         .getLogger("app")
-        .error(`Failed to get ASN from Open Auth provider(${type}).`);
+        .error(`Failed to get valid ASN from Open Auth provider(${type}).`);
     } else {
       const { person, email } = result;
       if (person && email) {
