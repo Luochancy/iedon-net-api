@@ -133,7 +133,7 @@ export const getProbeSnapshots = async (c, sessionUuids = []) => {
   return result;
 };
 
-export const attachProbeSnapshots = async (c, collection, selector) => {
+export const attachProbeSnapshots = async (c, collection, selector, skipPredicate = null) => {
   if (
     !Array.isArray(collection) ||
     collection.length === 0 ||
@@ -142,13 +142,17 @@ export const attachProbeSnapshots = async (c, collection, selector) => {
     return;
   }
   const uuids = collection
+    .filter((item) => !(typeof skipPredicate === "function" && skipPredicate(item)))
     .map((item) => selector(item))
     .filter((uuid) => typeof uuid === "string" && uuid.length > 0);
-  if (!uuids.length) return;
-  const probeMap = await getProbeSnapshots(c, uuids);
+  const probeMap = uuids.length ? await getProbeSnapshots(c, uuids) : new Map();
   for (const item of collection) {
     const uuid = selector(item);
     if (!uuid) continue;
+    if (typeof skipPredicate === "function" && skipPredicate(item)) {
+      item.probe = createEmptyProbeSnapshot();
+      continue;
+    }
     const snapshot = probeMap.get(uuid);
     if (snapshot) {
       item.probe = snapshot || createEmptyProbeSnapshot();

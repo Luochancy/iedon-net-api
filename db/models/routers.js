@@ -98,10 +98,9 @@ export const initModel = (sequelize) =>
       },
       linkTypes: {
         field: "link_types",
-        type: DataTypes.STRING,
+        type: DataTypes.TEXT,
         allowNull: false,
-        defaultValue: '["wireguard"]',
-        comment: 'e.g.: ["direct", "wireguard", "openvpn", "gre", "ip6gre"]',
+        comment: 'JSON array, e.g.: ["direct", "wireguard", "ix:dn42ix-hk"]',
       },
       extensions: {
         field: "extensions",

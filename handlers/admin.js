@@ -20,6 +20,7 @@ import {
   generalAgentHandler,
   isUserAdmin,
   invalidateNetAsnCache,
+  extractIxId,
 } from "./services/peeringService.js";
 import {
   getUpdateSettings,
@@ -319,7 +320,32 @@ const handlers = {
     if (nullOrEmpty(routerUuid) || typeof routerUuid !== "string")
       return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
 
+    const legacyIxKeys = new Set();
     try {
+      const existing = await c.var.app.models.routers.findOne({
+        attributes: ["link_types"],
+        where: { uuid: routerUuid },
+      });
+      if (existing?.dataValues?.link_types) {
+        try {
+          const parsed = JSON.parse(existing.dataValues.link_types);
+          if (Array.isArray(parsed)) {
+            for (const lt of parsed) {
+              const ixId = extractIxId(lt);
+              if (ixId) legacyIxKeys.add(`router:${routerUuid}:ixInterface:${ixId}`);
+            }
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+      const cachedMetric = await c.var.app.redis.getData(`router:${routerUuid}`);
+      if (Array.isArray(cachedMetric?.ixInterfaces)) {
+        for (const ix of cachedMetric.ixInterfaces) {
+          if (ix?.id) legacyIxKeys.add(`router:${routerUuid}:ixInterface:${ix.id}`);
+        }
+      }
+
       const rows = await c.var.app.models.routers.destroy({
         where: {
           uuid: routerUuid,
@@ -333,6 +359,7 @@ const handlers = {
     await Promise.allSettled([
       c.var.app.redis.deleteData(`router:${routerUuid}`),
       c.var.app.redis.deleteData(`router:${routerUuid}:directInterface`),
+      ...Array.from(legacyIxKeys).map((key) => c.var.app.redis.deleteData(key)),
     ]);
     return makeResponse(c, RESPONSE_CODE.OK);
   },

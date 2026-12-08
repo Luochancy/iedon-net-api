@@ -21,7 +21,8 @@ import {
   PEERING_STATUS,
   requestAgentToSync,
   getRouterCbParams,
-  getBgpSession
+  getBgpSession,
+  isDirectLikeLinkType,
 } from "./services/peeringService.js";
 import { createEmptyProbeSnapshot, getProbeSnapshots, deleteProbeEntries } from "./services/probeService.js";
 import { handleAgentRelayBinaryDownload } from "./services/updateService.js";
@@ -203,6 +204,7 @@ async function heartbeat(c, router) {
             : 1500,
         subnet4: typeof ix.subnet4 === "string" ? ix.subnet4.trim().slice(0, 64) : "",
         subnet6: typeof ix.subnet6 === "string" ? ix.subnet6.trim().slice(0, 64) : "",
+        managePeerIP: Boolean(ix.managePeerIP),
         note: typeof ix.note === "string" ? ix.note.trim().slice(0, 200) : "",
       }));
   }
@@ -218,19 +220,26 @@ async function heartbeat(c, router) {
 async function probeSummary(c, router) {
   try {
     const rows = await c.var.app.models.bgpSessions.findAll({
-      attributes: ["uuid"],
+      attributes: ["uuid", "type"],
       where: { router },
     });
-    const sessionUuids = rows.map((row) => row.dataValues.uuid).filter(Boolean);
-    const probeMap = await getProbeSnapshots(c, sessionUuids);
-    const probes = sessionUuids.map((uuid) => {
-      const snapshot = probeMap.get(uuid) || createEmptyProbeSnapshot();
-      return {
-        uuid,
-        ipv4: snapshot.ipv4,
-        ipv6: snapshot.ipv6,
-      };
-    });
+    const probeableUuids = rows
+      .filter((row) => row.dataValues.uuid && !isDirectLikeLinkType(row.dataValues.type))
+      .map((row) => row.dataValues.uuid);
+    const probeMap = await getProbeSnapshots(c, probeableUuids);
+    const probes = rows
+      .filter((row) => Boolean(row.dataValues.uuid))
+      .map((row) => {
+        const uuid = row.dataValues.uuid;
+        const snapshot = isDirectLikeLinkType(row.dataValues.type)
+          ? createEmptyProbeSnapshot()
+          : probeMap.get(uuid) || createEmptyProbeSnapshot();
+        return {
+          uuid,
+          ipv4: snapshot.ipv4,
+          ipv6: snapshot.ipv6,
+        };
+      });
     return makeResponse(c, RESPONSE_CODE.OK, probes);
   } catch (error) {
     c.var.app.logger.getLogger("app").error(error);

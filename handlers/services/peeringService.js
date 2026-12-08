@@ -90,8 +90,143 @@ export function isIxLinkType(linkType) {
   return extractIxId(linkType) !== null;
 }
 
-function isDirectLikeLinkType(linkType) {
+export function isDirectLikeLinkType(linkType) {
   return linkType === "direct" || isIxLinkType(linkType);
+}
+
+const IPV6_LINK_LOCAL_PREFIX_RE = /^fe[89ab][0-9a-f]:/i;
+const HEARTBEAT_FRESH_WINDOW_MS = 15 * 60 * 1000;
+
+function stripCidrSuffix(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  const idx = trimmed.indexOf("/");
+  return idx >= 0 ? trimmed.slice(0, idx).trim() : trimmed;
+}
+
+function parseIPv4ToInt(ip) {
+  if (typeof ip !== "string" || !IPV4_REGEX.test(ip)) return null;
+  const parts = ip.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return (((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3]) >>> 0;
+}
+
+function parseIPv6ToBigInt(ip) {
+  if (typeof ip !== "string" || !ip.includes(":")) return null;
+  let s = ip.trim().toLowerCase();
+  const zoneIdx = s.indexOf("%");
+  if (zoneIdx !== -1) s = s.slice(0, zoneIdx);
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+
+  const expandPart = (part) => {
+    if (!part) return [];
+    const tokens = part.split(":");
+    const out = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.includes(".")) {
+        if (i !== tokens.length - 1) return null;
+        const v4 = parseIPv4ToInt(tok);
+        if (v4 === null) return null;
+        out.push((v4 >>> 16) & 0xffff, v4 & 0xffff);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        out.push(parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  const left = expandPart(halves[0]);
+  if (left === null) return null;
+  let groups;
+  if (halves.length === 1) {
+    if (left.length !== 8) return null;
+    groups = left;
+  } else {
+    const right = expandPart(halves[1]);
+    if (right === null) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...new Array(missing).fill(0), ...right];
+  }
+  let val = 0n;
+  for (const g of groups) {
+    val = (val << 16n) | BigInt(g);
+  }
+  return val;
+}
+
+function isIPv4InCidr(ip, cidr) {
+  if (typeof cidr !== "string" || !cidr.includes("/")) return false;
+  const [netIp, prefixStr] = cidr.trim().split("/");
+  if (!/^\d{1,2}$/.test(prefixStr)) return false;
+  const prefix = Number(prefixStr);
+  if (prefix < 0 || prefix > 32) return false;
+  const ipVal = parseIPv4ToInt(ip);
+  const netVal = parseIPv4ToInt(netIp);
+  if (ipVal === null || netVal === null) return false;
+  if (prefix === 0) return true;
+  const mask = (0xffffffff << (32 - prefix)) >>> 0;
+  return ((ipVal & mask) >>> 0) === ((netVal & mask) >>> 0);
+}
+
+function isIPv6InCidr(ip, cidr) {
+  if (typeof cidr !== "string" || !cidr.includes("/")) return false;
+  const [netIp, prefixStr] = cidr.trim().split("/");
+  if (!/^\d{1,3}$/.test(prefixStr)) return false;
+  const prefix = Number(prefixStr);
+  if (prefix < 0 || prefix > 128) return false;
+  const ipVal = parseIPv6ToBigInt(ip);
+  const netVal = parseIPv6ToBigInt(netIp);
+  if (ipVal === null || netVal === null) return false;
+  if (prefix === 0) return true;
+  const shift = BigInt(128 - prefix);
+  return (ipVal >> shift) === (netVal >> shift);
+}
+
+function areIPsEqual(a, b, isV6) {
+  const ca = stripCidrSuffix(a);
+  const cb = stripCidrSuffix(b);
+  if (!ca || !cb) return false;
+  if (isV6) {
+    const va = parseIPv6ToBigInt(ca);
+    const vb = parseIPv6ToBigInt(cb);
+    return va !== null && vb !== null && va === vb;
+  }
+  const va = parseIPv4ToInt(ca);
+  const vb = parseIPv4ToInt(cb);
+  return va !== null && vb !== null && va === vb;
+}
+
+function validateIxPeerAddresses(ixMeta, ipv4, ipv6, ipv6LinkLocal) {
+  if (!ixMeta) return true;
+  const managePeerIP = Boolean(ixMeta.managePeerIP);
+
+  if (ipv4) {
+    const localV4 = stripCidrSuffix(ixMeta.ipv4);
+    if (!managePeerIP && !localV4) return false;
+    if (localV4 && areIPsEqual(ipv4, localV4, false)) return false;
+    if (ixMeta.subnet4 && !isIPv4InCidr(ipv4, ixMeta.subnet4)) return false;
+  }
+
+  if (ipv6) {
+    if (IPV6_LINK_LOCAL_PREFIX_RE.test(ipv6)) return false;
+    const localV6 = stripCidrSuffix(ixMeta.ipv6);
+    if (!managePeerIP && !localV6) return false;
+    if (localV6 && areIPsEqual(ipv6, localV6, true)) return false;
+    if (ixMeta.subnet6 && !isIPv6InCidr(ipv6, ixMeta.subnet6)) return false;
+  }
+
+  if (ipv6LinkLocal) {
+    if (!IPV6_LINK_LOCAL_PREFIX_RE.test(ipv6LinkLocal)) return false;
+    const localLL = stripCidrSuffix(ixMeta.ipv6LinkLocal);
+    if (!managePeerIP && !localLL) return false;
+    if (localLL && areIPsEqual(ipv6LinkLocal, localLL, true)) return false;
+  }
+
+  return true;
 }
 
 function getSharedInterfaceCacheKey(routerUuid, linkType) {
@@ -412,7 +547,12 @@ export async function enumPeeringSessions(c, enumAll = false) {
       sessions.push(data);
     }
 
-    await attachProbeSnapshots(c, sessions, (session) => session.uuid);
+    await attachProbeSnapshots(
+      c,
+      sessions,
+      (session) => session.uuid,
+      (session) => isDirectLikeLinkType(session.type)
+    );
   } catch (error) {
     c.var.app.logger.getLogger("app").error(error);
     return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);
@@ -435,9 +575,32 @@ export async function nodeInfo(c) {
     peerAsn = _asn;
   }
 
-  const [url, agentSecret] = await getRouterCbParams(c, routerUuid, null, !isAdmin);
+  const routerWhere = { uuid: routerUuid };
+  if (!isAdmin) routerWhere.public = true;
+  const routerRow = await c.var.app.models.routers.findOne({
+    attributes: ["agent_secret", "callback_url", "link_types"],
+    where: routerWhere,
+  });
+  const url = routerRow?.dataValues?.callback_url || null;
+  const agentSecret = routerRow?.dataValues?.agent_secret || null;
   if (!url || !agentSecret)
     return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
+
+  // Enforce router link_types allowlist before forwarding /info to the agent
+  const requestedLinkType = data?.linkType;
+  let allowedTypes = [];
+  try {
+    allowedTypes = JSON.parse(routerRow.dataValues.link_types || "[]");
+  } catch {
+    allowedTypes = [];
+  }
+  if (
+    typeof requestedLinkType !== "string" ||
+    !Array.isArray(allowedTypes) ||
+    !allowedTypes.includes(requestedLinkType)
+  ) {
+    return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+  }
 
   // Count existing sessions for this ASN on this router
   const existingSessionCount = await c.var.app.models.bgpSessions.count({
@@ -487,14 +650,13 @@ export async function nodeInfo(c) {
       );
     return makeResponse(c, RESPONSE_CODE.ROUTER_OPERATION_FAILED);
   }
-  // Cache authoritative physical interface name returned by the agent (direct or ix:<id>)
-  const requestedLinkType = data?.linkType;
+  // Cache authoritative direct physical interface name (IX interfaces are resolved live from heartbeat / /info)
   const directIf = response.data.data?.directLocalIps?.defaultInterface;
-  if (isDirectLikeLinkType(requestedLinkType) && isSafePhysicalInterfaceName(directIf)) {
+  if (requestedLinkType === "direct" && isSafePhysicalInterfaceName(directIf)) {
     await c.var.app.redis.setDataEx(
       getSharedInterfaceCacheKey(routerUuid, requestedLinkType),
       directIf,
-      3600
+      300
     );
   }
   return makeResponse(c, RESPONSE_CODE.OK, response.data.data);
@@ -725,10 +887,63 @@ export async function setPeeringSession(c, modify = false) {
 
     // router is open and has enough capacity for new peerings or modify existing one
     let ifname = "";
+    let effectiveMtu = _mtu;
     let session = null;
     let sessionUuid = _sessionUuid; // Use existing UUID for modify
     const peerAsn = isAdmin ? _asn : Number(c.var.state.asn);
-    const resolveSharedInterface = async (linkType) => {
+
+    // Resolve authoritative shared interface + IX metadata from live heartbeat first, falling back to agent /info
+    const resolveSharedInterfaceMeta = async (linkType) => {
+      const ixId = extractIxId(linkType);
+      if (ixId) {
+        const routerMetric = await c.var.app.redis.getData(`router:${routerUuid}`);
+        const isHeartbeatFresh =
+          routerMetric &&
+          Array.isArray(routerMetric.ixInterfaces) &&
+          (!routerMetric.timestamp || Date.now() - routerMetric.timestamp < HEARTBEAT_FRESH_WINDOW_MS);
+        if (isHeartbeatFresh) {
+          const matched = routerMetric.ixInterfaces.find((ix) => ix && ix.id === ixId);
+          if (matched && isSafePhysicalInterfaceName(matched.interface)) {
+            return {
+              interface: matched.interface,
+              ipv4: matched.ipv4 || "",
+              ipv6: matched.ipv6 || "",
+              ipv6LinkLocal: matched.ipv6LinkLocal || "",
+              subnet4: matched.subnet4 || "",
+              subnet6: matched.subnet6 || "",
+              managePeerIP: Boolean(matched.managePeerIP),
+              defaultMTU: Number.isInteger(matched.defaultMTU) ? matched.defaultMTU : 1500,
+            };
+          }
+        }
+        // Fallback to live agent /info (no stale 1-hour Redis cache for IX)
+        const salt = await bcryptGenSalt();
+        const token = await bcryptGenHash(`${agentSecret}${routerUuid}`, salt);
+        const agentResp = await c.var.app.fetch.post(
+          `${url}/info`,
+          { asn: peerAsn, existingSessionCount: 0, data: { linkType, bgpExtensions: extensions } },
+          "json",
+          { headers: { [AUTHORIZATION_HEADER]: `Bearer ${token}` } }
+        );
+        const ips = agentResp?.status === 200 && agentResp.data?.code === 0
+          ? agentResp.data?.data?.directLocalIps
+          : null;
+        if (ips && isSafePhysicalInterfaceName(ips.defaultInterface)) {
+          return {
+            interface: ips.defaultInterface,
+            ipv4: ips.ipv4 || "",
+            ipv6: ips.ipv6 || "",
+            ipv6LinkLocal: ips.ipv6LinkLocal || "",
+            subnet4: ips.subnet4 || "",
+            subnet6: ips.subnet6 || "",
+            managePeerIP: Boolean(ips.managePeerIP),
+            defaultMTU: Number.isInteger(ips.defaultMTU) ? ips.defaultMTU : 1500,
+          };
+        }
+        return null;
+      }
+
+      // Direct Ethernet: check short-lived cache, fallback to live agent /info
       const cacheKey = getSharedInterfaceCacheKey(routerUuid, linkType);
       let verifiedIf = await c.var.app.redis.getData(cacheKey);
       if (!isSafePhysicalInterfaceName(verifiedIf)) {
@@ -740,15 +955,17 @@ export async function setPeeringSession(c, modify = false) {
           "json",
           { headers: { [AUTHORIZATION_HEADER]: `Bearer ${token}` } }
         );
-        const candidate = agentResp?.status === 200 ? agentResp.data?.data?.directLocalIps?.defaultInterface : null;
+        const candidate = agentResp?.status === 200 && agentResp.data?.code === 0
+          ? agentResp.data?.data?.directLocalIps?.defaultInterface
+          : null;
         if (isSafePhysicalInterfaceName(candidate)) {
           verifiedIf = candidate;
-          await c.var.app.redis.setDataEx(cacheKey, verifiedIf, 3600);
+          await c.var.app.redis.setDataEx(cacheKey, verifiedIf, 300);
         } else {
           verifiedIf = null;
         }
       }
-      return isSafePhysicalInterfaceName(verifiedIf) ? verifiedIf : null;
+      return isSafePhysicalInterfaceName(verifiedIf) ? { interface: verifiedIf } : null;
     };
 
     const checkIfNameExist = async (interfaceName) => {
@@ -783,17 +1000,26 @@ export async function setPeeringSession(c, modify = false) {
         return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
       }
       if (isDirectLikeLinkType(_type)) {
-        if (session.type === _type) {
-          // Preserve physical/IX interface name verbatim
-          ifname = session.interface;
-        } else {
-          // Switched to direct or a different IX: resolve authoritative interface from agent
-          const resolved = await resolveSharedInterface(_type);
-          if (!resolved) {
+        // Always resolve the live authoritative interface (handles IX interface renames cleanly)
+        const resolvedMeta = await resolveSharedInterfaceMeta(_type);
+        if (!resolvedMeta) {
+          if (session.type === _type && isSafePhysicalInterfaceName(session.interface)) {
+            ifname = session.interface;
+          } else {
             await transaction.rollback();
             return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
           }
-          ifname = resolved;
+        } else {
+          if (isIxLinkType(_type)) {
+            if (!validateIxPeerAddresses(resolvedMeta, _ipv4, _ipv6, _ipv6_link_local)) {
+              await transaction.rollback();
+              return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+            }
+            if (resolvedMeta.defaultMTU >= 1280 && resolvedMeta.defaultMTU <= 9999) {
+              effectiveMtu = resolvedMeta.defaultMTU;
+            }
+          }
+          ifname = resolvedMeta.interface;
         }
       } else if (isDirectLikeLinkType(session.type)) {
         // Switched away from a shared physical/IX interface to a tunnel: generate fresh tunnel name
@@ -813,13 +1039,22 @@ export async function setPeeringSession(c, modify = false) {
       sessionUuid = randomUUID();
 
       if (isDirectLikeLinkType(_type)) {
-        // Never trust client-supplied interface names: use agent-verified interface
-        const resolved = await resolveSharedInterface(_type);
-        if (!resolved) {
+        // Never trust client-supplied interface names: use agent-verified interface & validate IX rules
+        const resolvedMeta = await resolveSharedInterfaceMeta(_type);
+        if (!resolvedMeta) {
           await transaction.rollback();
           return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
         }
-        ifname = resolved;
+        if (isIxLinkType(_type)) {
+          if (!validateIxPeerAddresses(resolvedMeta, _ipv4, _ipv6, _ipv6_link_local)) {
+            await transaction.rollback();
+            return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+          }
+          if (resolvedMeta.defaultMTU >= 1280 && resolvedMeta.defaultMTU <= 9999) {
+            effectiveMtu = resolvedMeta.defaultMTU;
+          }
+        }
+        ifname = resolvedMeta.interface;
       } else {
         // Extract last 6 characters of UUID for interface naming (15 char limit)
         // Use underscore instead of dash for BIRD compatibility
@@ -851,7 +1086,7 @@ export async function setPeeringSession(c, modify = false) {
       endpoint: _endpoint || null,
       credential: _credential || null,
       data: JSON.stringify(_data),
-      mtu: _mtu,
+      mtu: effectiveMtu,
       policy: _policy,
       lastError: null,
     };
@@ -895,9 +1130,13 @@ export async function getPeeringSession(c) {
   if (!(await isUserAdmin(c)) && session.asn !== Number(c.var.state.asn))
     return makeResponse(c, RESPONSE_CODE.NOT_FOUND);
 
-  const probeSnapshots = await getProbeSnapshots(c, [sessionUuid]);
-  const probe = probeSnapshots.get(sessionUuid);
-  session.probe = probe || createEmptyProbeSnapshot();
+  if (isDirectLikeLinkType(session.type)) {
+    session.probe = createEmptyProbeSnapshot();
+  } else {
+    const probeSnapshots = await getProbeSnapshots(c, [sessionUuid]);
+    const probe = probeSnapshots.get(sessionUuid);
+    session.probe = probe || createEmptyProbeSnapshot();
+  }
 
   // Backfill lastError from Redis BGP status when DB has no error recorded.
   // BIRD reports protocol-level errors (e.g. "Neighbor lost") that the agent
