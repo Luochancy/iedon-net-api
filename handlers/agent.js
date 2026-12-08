@@ -24,6 +24,7 @@ import {
   getBgpSession
 } from "./services/peeringService.js";
 import { createEmptyProbeSnapshot, getProbeSnapshots, deleteProbeEntries } from "./services/probeService.js";
+import { handleAgentRelayBinaryDownload } from "./services/updateService.js";
 
 async function verifyAgentApiKey(c, router) {
   const header = c.req.header("Authorization");
@@ -70,6 +71,9 @@ export default async function (c) {
       return await modify(c, router);
     case "probe":
       return await probeSummary(c, router);
+    case "update-binary":
+      if (c.req.method !== "GET") return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+      return await handleAgentRelayBinaryDownload(c, router);
     default:
       return makeResponse(c, RESPONSE_CODE.NOT_FOUND);
   }
@@ -134,22 +138,78 @@ async function sessions(c, router) {
 }
 
 async function heartbeat(c, router) {
-  const { version, kernel, loadAvg, uptime, rs, tx, rx, tcp, udp, timestamp } =
-    c.var.body || {};
+  const {
+    version,
+    agentVersion,
+    agentCommit,
+    agentOs,
+    agentArch,
+    remoteUpdateEnabled,
+    ixInterfaces,
+    kernel,
+    loadAvg,
+    uptime,
+    rs,
+    tx,
+    rx,
+    tcp,
+    udp,
+    timestamp,
+  } = c.var.body || {};
+
+  const payload = {
+    version: version || "",
+    kernel: kernel || "",
+    loadAvg: loadAvg || "",
+    uptime: uptime || 0,
+    rs: rs || "",
+    tx: tx || 0,
+    rx: rx || 0,
+    tcp: tcp || 0,
+    udp: udp || 0,
+    timestamp: timestamp || 0,
+  };
+  if (typeof agentVersion === "string") payload.agentVersion = agentVersion;
+  if (typeof agentCommit === "string") payload.agentCommit = agentCommit;
+  if (typeof agentOs === "string") payload.agentOs = agentOs;
+  if (typeof agentArch === "string") payload.agentArch = agentArch;
+  if (typeof remoteUpdateEnabled === "boolean") {
+    payload.remoteUpdateEnabled = remoteUpdateEnabled;
+  }
+  if (Array.isArray(ixInterfaces)) {
+    const IX_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/;
+    const IFACE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,14}$/;
+    payload.ixInterfaces = ixInterfaces
+      .filter(
+        (ix) =>
+          ix &&
+          typeof ix === "object" &&
+          typeof ix.id === "string" &&
+          IX_ID_RE.test(ix.id) &&
+          typeof ix.interface === "string" &&
+          IFACE_RE.test(ix.interface)
+      )
+      .slice(0, 32)
+      .map((ix) => ({
+        id: ix.id,
+        name: typeof ix.name === "string" && ix.name.trim() ? ix.name.trim().slice(0, 64) : ix.id,
+        interface: ix.interface,
+        ipv4: typeof ix.ipv4 === "string" ? ix.ipv4.trim().slice(0, 64) : "",
+        ipv6: typeof ix.ipv6 === "string" ? ix.ipv6.trim().slice(0, 64) : "",
+        ipv6LinkLocal: typeof ix.ipv6LinkLocal === "string" ? ix.ipv6LinkLocal.trim().slice(0, 64) : "",
+        defaultMTU:
+          typeof ix.defaultMTU === "number" && Number.isInteger(ix.defaultMTU) && ix.defaultMTU >= 1280 && ix.defaultMTU <= 9999
+            ? ix.defaultMTU
+            : 1500,
+        subnet4: typeof ix.subnet4 === "string" ? ix.subnet4.trim().slice(0, 64) : "",
+        subnet6: typeof ix.subnet6 === "string" ? ix.subnet6.trim().slice(0, 64) : "",
+        note: typeof ix.note === "string" ? ix.note.trim().slice(0, 200) : "",
+      }));
+  }
+
   return makeResponse(
     c,
-    (await c.var.app.redis.setData(`router:${router}`, {
-      version: version || "",
-      kernel: kernel || "",
-      loadAvg: loadAvg || "",
-      uptime: uptime || 0,
-      rs: rs || "",
-      tx: tx || 0,
-      rx: rx || 0,
-      tcp: tcp || 0,
-      udp: udp || 0,
-      timestamp: timestamp || 0,
-    }))
+    (await c.var.app.redis.setData(`router:${router}`, payload))
       ? RESPONSE_CODE.OK
       : RESPONSE_CODE.SERVER_ERROR
   );

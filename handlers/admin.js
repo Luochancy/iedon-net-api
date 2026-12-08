@@ -21,6 +21,12 @@ import {
   isUserAdmin,
   invalidateNetAsnCache,
 } from "./services/peeringService.js";
+import {
+  getUpdateSettings,
+  getLatestAgentRelease,
+  computeNodeUpdateStatus,
+  triggerAgentRemoteUpdate,
+} from "./services/updateService.js";
 import sequelize from "sequelize";
 
 export default async function (c) {
@@ -229,7 +235,19 @@ const handlers = {
       typeof callbackUrl !== "string" ||
       nullOrEmpty(callbackUrl) ||
       !Array.isArray(linkTypes) ||
-      linkTypes.some((e) => typeof e !== "string") ||
+      linkTypes.some(
+        (e) =>
+          typeof e !== "string" ||
+          (![
+            "wireguard",
+            "openvpn",
+            "ipsec",
+            "gre",
+            "ip6gre",
+            "direct",
+          ].includes(e) &&
+            !/^ix:[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/.test(e))
+      ) ||
       (!nullOrEmpty(extensions) &&
         (!Array.isArray(extensions) ||
           extensions.some((e) => typeof e !== "string"))) ||
@@ -269,7 +287,7 @@ const handlers = {
         ipv4,
         ipv6,
         ipv6LinkLocal,
-        linkTypes: JSON.stringify(linkTypes),
+        linkTypes: JSON.stringify([...new Set(linkTypes)]),
         extensions: JSON.stringify(Array.isArray(extensions) ? extensions : []),
         allowedPolicies: JSON.stringify(Array.isArray(allowedPolicies) ? allowedPolicies : []),
       };
@@ -393,5 +411,81 @@ const handlers = {
 
   async querySession(c) {
     return await queryPeeringSession(c);
+  },
+
+  async checkAgentUpdates(c) {
+    const settings = getUpdateSettings(c.var.app);
+    if (!settings.enabled) {
+      return makeResponse(c, RESPONSE_CODE.OK, {
+        enabled: false,
+        latest: null,
+        defaultDownloadMode: settings.defaultDownloadMode,
+        nodes: {},
+      });
+    }
+
+    try {
+      const force = Boolean(c.var.body?.force);
+      const latest = await getLatestAgentRelease(c, force);
+      const routerRows = await c.var.app.models.routers.findAll({
+        attributes: ["uuid"],
+      });
+      const uuids = routerRows.map((r) => r.dataValues.uuid).filter(Boolean);
+
+      const metricResults = await Promise.allSettled(
+        uuids.map((uuid) =>
+          c.var.app.redis.getData(`router:${uuid}`).then((m) => [uuid, m || null])
+        )
+      );
+
+      const nodes = {};
+      for (const r of metricResults) {
+        if (r.status === "fulfilled") {
+          const [uuid, metric] = r.value;
+          nodes[uuid] = computeNodeUpdateStatus(metric, latest);
+        }
+      }
+
+      return makeResponse(c, RESPONSE_CODE.OK, {
+        enabled: true,
+        latest,
+        defaultDownloadMode: settings.defaultDownloadMode,
+        nodes,
+      });
+    } catch (error) {
+      c.var.app.logger
+        ?.getLogger("app")
+        ?.error(`Failed to check agent updates: ${error}`);
+      return makeResponse(
+        c,
+        RESPONSE_CODE.SERVER_ERROR,
+        error?.message || "Failed to check agent updates"
+      );
+    }
+  },
+
+  async updateAgent(c) {
+    const routerUuid = c.var.body?.router;
+    const mode = c.var.body?.mode;
+    const tag = c.var.body?.tag;
+
+    if (
+      nullOrEmpty(routerUuid) ||
+      typeof routerUuid !== "string" ||
+      (mode !== undefined && mode !== "direct" && mode !== "relay") ||
+      (tag !== undefined && tag !== null && typeof tag !== "string")
+    ) {
+      return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+    }
+
+    const result = await triggerAgentRemoteUpdate(c, routerUuid, { mode, tag });
+    if (result.ok) {
+      return makeResponse(c, RESPONSE_CODE.OK, result.data);
+    }
+    return makeResponse(
+      c,
+      result.code || RESPONSE_CODE.ROUTER_OPERATION_FAILED,
+      result.message || "Agent update failed"
+    );
   },
 };

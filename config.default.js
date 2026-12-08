@@ -257,6 +257,16 @@ export default {
     timestampToleranceSec: 120, // Anti replay tolerance for packet timestamp
   },
 
+  agentUpdateSettings: {
+    enabled: true,
+    githubRepo: 'Luochancy/peerapi-agent',
+    githubToken: '', // Optional GitHub PAT to raise API rate limits (60/hr -> 5000/hr)
+    checkIntervalSec: 1800, // Cache latest GitHub release metadata in Redis (seconds)
+    defaultDownloadMode: 'direct', // 'direct' (agent downloads from GitHub) or 'relay' (API proxies binary to agent)
+    downloadProxyPrefix: '', // Optional mirror prefix for direct mode (host must also be in agent update.allowedHosts)
+    maxBinarySizeBytes: 128 * 1024 * 1024, // 128 MiB limit for relay downloads
+  },
+
   // Configure CORS, preflight headers and custom headers here
   preflightHeaders: {
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',

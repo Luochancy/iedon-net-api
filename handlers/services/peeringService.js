@@ -77,7 +77,37 @@ export const PEERING_STATUS = {
 const AUTHORIZATION_HEADER = "Authorization";
 
 const DIRECT_IFACE_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,14}$/;
+export const IX_TYPE_REGEX = /^ix:([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})$/;
 const HOSTNAME_REGEX = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
+
+export function extractIxId(linkType) {
+  if (typeof linkType !== "string") return null;
+  const m = IX_TYPE_REGEX.exec(linkType);
+  return m ? m[1] : null;
+}
+
+export function isIxLinkType(linkType) {
+  return extractIxId(linkType) !== null;
+}
+
+function isDirectLikeLinkType(linkType) {
+  return linkType === "direct" || isIxLinkType(linkType);
+}
+
+function getSharedInterfaceCacheKey(routerUuid, linkType) {
+  const ixId = extractIxId(linkType);
+  if (ixId) return `router:${routerUuid}:ixInterface:${ixId}`;
+  return `router:${routerUuid}:directInterface`;
+}
+
+function isSafePhysicalInterfaceName(candidate) {
+  return (
+    typeof candidate === "string" &&
+    DIRECT_IFACE_REGEX.test(candidate) &&
+    candidate !== "." &&
+    candidate !== ".."
+  );
+}
 
 function parseHostPortEndpoint(raw) {
   const s = String(raw).trim();
@@ -457,10 +487,15 @@ export async function nodeInfo(c) {
       );
     return makeResponse(c, RESPONSE_CODE.ROUTER_OPERATION_FAILED);
   }
-  // Cache authoritative direct physical interface name returned by the agent
+  // Cache authoritative physical interface name returned by the agent (direct or ix:<id>)
+  const requestedLinkType = data?.linkType;
   const directIf = response.data.data?.directLocalIps?.defaultInterface;
-  if (typeof directIf === "string" && DIRECT_IFACE_REGEX.test(directIf) && directIf !== "." && directIf !== "..") {
-    await c.var.app.redis.setDataEx(`router:${routerUuid}:directInterface`, directIf, 3600);
+  if (isDirectLikeLinkType(requestedLinkType) && isSafePhysicalInterfaceName(directIf)) {
+    await c.var.app.redis.setDataEx(
+      getSharedInterfaceCacheKey(routerUuid, requestedLinkType),
+      directIf,
+      3600
+    );
   }
   return makeResponse(c, RESPONSE_CODE.OK, response.data.data);
 }
@@ -585,7 +620,7 @@ export async function setPeeringSession(c, modify = false) {
     nullOrEmpty(_credential) &&
     _type !== "gre" &&
     _type !== "ip6gre" &&
-    _type !== "direct"
+    !isDirectLikeLinkType(_type)
   ) {
     return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
   }
@@ -597,7 +632,7 @@ export async function setPeeringSession(c, modify = false) {
         if (!IPV4_REGEX.test(_endpoint)) return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
       } else if (_type === "ip6gre") {
         if (!IPV6_REGEX.test(_endpoint)) return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
-      } else if (_type === "direct") {
+      } else if (isDirectLikeLinkType(_type)) {
         if (!IPV4_REGEX.test(_endpoint) && !IPV6_REGEX.test(_endpoint)) {
           return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
         }
@@ -693,6 +728,41 @@ export async function setPeeringSession(c, modify = false) {
     let session = null;
     let sessionUuid = _sessionUuid; // Use existing UUID for modify
     const peerAsn = isAdmin ? _asn : Number(c.var.state.asn);
+    const resolveSharedInterface = async (linkType) => {
+      const cacheKey = getSharedInterfaceCacheKey(routerUuid, linkType);
+      let verifiedIf = await c.var.app.redis.getData(cacheKey);
+      if (!isSafePhysicalInterfaceName(verifiedIf)) {
+        const salt = await bcryptGenSalt();
+        const token = await bcryptGenHash(`${agentSecret}${routerUuid}`, salt);
+        const agentResp = await c.var.app.fetch.post(
+          `${url}/info`,
+          { asn: peerAsn, existingSessionCount: 0, data: { linkType, bgpExtensions: extensions } },
+          "json",
+          { headers: { [AUTHORIZATION_HEADER]: `Bearer ${token}` } }
+        );
+        const candidate = agentResp?.status === 200 ? agentResp.data?.data?.directLocalIps?.defaultInterface : null;
+        if (isSafePhysicalInterfaceName(candidate)) {
+          verifiedIf = candidate;
+          await c.var.app.redis.setDataEx(cacheKey, verifiedIf, 3600);
+        } else {
+          verifiedIf = null;
+        }
+      }
+      return isSafePhysicalInterfaceName(verifiedIf) ? verifiedIf : null;
+    };
+
+    const checkIfNameExist = async (interfaceName) => {
+      const ifNameCount = await c.var.app.models.bgpSessions.count({
+        where: {
+          router: routerUuid,
+          asn: peerAsn,
+          interface: interfaceName,
+        },
+        transaction,
+      });
+      return ifNameCount !== 0;
+    };
+
     if (modify) {
       session = await getBgpSession(c, _sessionUuid, transaction);
       if (!session) {
@@ -712,39 +782,44 @@ export async function setPeeringSession(c, modify = false) {
         await transaction.rollback();
         return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
       }
-      // Preserve physical interface name verbatim for direct Ethernet (e.g. br-dn42)
-      ifname = _type === "direct" ? session.interface : session.interface.replace(/-/g, "_");
+      if (isDirectLikeLinkType(_type)) {
+        if (session.type === _type) {
+          // Preserve physical/IX interface name verbatim
+          ifname = session.interface;
+        } else {
+          // Switched to direct or a different IX: resolve authoritative interface from agent
+          const resolved = await resolveSharedInterface(_type);
+          if (!resolved) {
+            await transaction.rollback();
+            return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
+          }
+          ifname = resolved;
+        }
+      } else if (isDirectLikeLinkType(session.type)) {
+        // Switched away from a shared physical/IX interface to a tunnel: generate fresh tunnel name
+        const uuidSuffix = sessionUuid.slice(-6);
+        const asnSuffix = (peerAsn % 100000).toString();
+        ifname = `as${asnSuffix}_${uuidSuffix}`;
+      } else {
+        ifname = session.interface.replace(/-/g, "_");
+      }
+
+      if (ifname !== session.interface && (await checkIfNameExist(ifname))) {
+        await transaction.rollback();
+        return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
+      }
     } else {
       // Generate UUID for new session
       sessionUuid = randomUUID();
 
-      if (_type === "direct") {
-        // Never trust client-supplied interface names: use agent-cached defaultInterface
-        let verifiedDirectIf = await c.var.app.redis.getData(
-          `router:${routerUuid}:directInterface`
-        );
-        if (!verifiedDirectIf) {
-          // Cache miss: fetch authoritative directLocalIps directly from the agent
-          const salt = await bcryptGenSalt();
-          const token = await bcryptGenHash(`${agentSecret}${routerUuid}`, salt);
-          const agentResp = await c.var.app.fetch.post(
-            `${url}/info`,
-            { asn: peerAsn, existingSessionCount: 0, data: { linkType: "direct", bgpExtensions: extensions } },
-            "json",
-            { headers: { [AUTHORIZATION_HEADER]: `Bearer ${token}` } }
-          );
-          const candidate = agentResp?.status === 200 ? agentResp.data?.data?.directLocalIps?.defaultInterface : null;
-          if (typeof candidate === "string" && DIRECT_IFACE_REGEX.test(candidate) && candidate !== "." && candidate !== "..") {
-            verifiedDirectIf = candidate;
-            await c.var.app.redis.setDataEx(`router:${routerUuid}:directInterface`, verifiedDirectIf, 3600);
-          }
-        }
-        if (typeof verifiedDirectIf === "string" && DIRECT_IFACE_REGEX.test(verifiedDirectIf) && verifiedDirectIf !== "." && verifiedDirectIf !== "..") {
-          ifname = verifiedDirectIf;
-        } else {
+      if (isDirectLikeLinkType(_type)) {
+        // Never trust client-supplied interface names: use agent-verified interface
+        const resolved = await resolveSharedInterface(_type);
+        if (!resolved) {
           await transaction.rollback();
           return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
         }
+        ifname = resolved;
       } else {
         // Extract last 6 characters of UUID for interface naming (15 char limit)
         // Use underscore instead of dash for BIRD compatibility
@@ -753,20 +828,7 @@ export async function setPeeringSession(c, modify = false) {
         ifname = `as${asnSuffix}_${uuidSuffix}`;
       }
 
-      // Check if the session with specific ifname already exists
-      const checkIfNameExist = async (interfaceName) => {
-        const ifNameCount = await c.var.app.models.bgpSessions.count({
-          where: {
-            router: routerUuid,
-            asn: peerAsn,
-            interface: interfaceName,
-          },
-          transaction,
-        });
-        return ifNameCount !== 0;
-      };
-
-      // UUID collision is extremely unlikely, but check anyway
+      // Check if a session with this (router, asn, interface) already exists
       if (await checkIfNameExist(ifname)) {
         await transaction.rollback();
         return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
