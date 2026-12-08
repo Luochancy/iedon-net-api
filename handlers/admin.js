@@ -13,7 +13,13 @@ See the LICENSE file in the project root for details.
 *******************************************************************
 */
 import { makeResponse, RESPONSE_CODE } from "../common/packet.js";
-import { nullOrEmpty, ASN_MIN, ASN_MAX } from "../common/helper.js";
+import {
+  nullOrEmpty,
+  ASN_MIN,
+  ASN_MAX,
+  bcryptGenHash,
+  bcryptGenSalt,
+} from "../common/helper.js";
 import {
   enumPeeringSessions,
   queryPeeringSession,
@@ -275,16 +281,22 @@ const handlers = {
         return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
     }
 
+    let savedUuid = router || null;
     try {
+      const normalizedCallbackUrl = callbackUrl.trim().replace(/\/+$/, "");
+      const normalizedLocation =
+        typeof location === "string" && location.trim()
+          ? location.trim().toUpperCase()
+          : null;
       const model = {
-        name,
+        name: name.trim(),
         description,
-        location,
+        location: normalizedLocation,
         public: _public,
         openPeering,
         autoPeering,
         sessionCapacity,
-        callbackUrl,
+        callbackUrl: normalizedCallbackUrl,
         ipv4,
         ipv6,
         ipv6LinkLocal,
@@ -305,14 +317,16 @@ const handlers = {
         await c.var.app.models.routers.update(model, {
           where: { uuid: router },
         });
+        savedUuid = router;
       } else if (type === "add") {
-        await c.var.app.models.routers.create(model);
+        const created = await c.var.app.models.routers.create(model);
+        savedUuid = created?.dataValues?.uuid || null;
       }
     } catch (error) {
       c.var.app.logger.getLogger("app").error(error);
       return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);
     }
-    return makeResponse(c, RESPONSE_CODE.OK);
+    return makeResponse(c, RESPONSE_CODE.OK, { router: savedUuid });
   },
 
   async deleteRouter(c) {
@@ -514,5 +528,100 @@ const handlers = {
       result.code || RESPONSE_CODE.ROUTER_OPERATION_FAILED,
       result.message || "Agent update failed"
     );
+  },
+
+  async testRouter(c) {
+    const routerUuid = c.var.body?.router;
+    if (nullOrEmpty(routerUuid) || typeof routerUuid !== "string") {
+      return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+    }
+
+    try {
+      const row = await c.var.app.models.routers.findOne({
+        attributes: ["uuid", "callback_url", "agent_secret"],
+        where: { uuid: routerUuid },
+      });
+      if (!row) {
+        return makeResponse(c, RESPONSE_CODE.NOT_FOUND);
+      }
+
+      const callbackUrl = String(row.dataValues.callback_url || "")
+        .trim()
+        .replace(/\/+$/, "");
+      const agentSecret = String(row.dataValues.agent_secret || "");
+
+      const metric = await c.var.app.redis.getData(`router:${routerUuid}`);
+      const heartbeatTimestamp =
+        metric && typeof metric.timestamp === "number" && metric.timestamp > 0
+          ? metric.timestamp
+          : null;
+      const heartbeatOnline = Boolean(
+        metric &&
+          typeof metric.uptime === "number" &&
+          metric.uptime > 0 &&
+          (!heartbeatTimestamp || Date.now() - heartbeatTimestamp < 15 * 60 * 1000)
+      );
+
+      let reachable = false;
+      let authenticated = false;
+      let httpStatus = null;
+      let sessionCount = null;
+      let errorMsg = null;
+      const startMs = Date.now();
+
+      if (!callbackUrl) {
+        errorMsg = "Callback URL is empty";
+      } else {
+        try {
+          const salt = await bcryptGenSalt();
+          const token = await bcryptGenHash(`${agentSecret}${routerUuid}`, salt);
+          const resp = await c.var.app.fetch.get(`${callbackUrl}/status`, "json", {
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          });
+          if (resp && typeof resp.status === "number") {
+            reachable = true;
+            httpStatus = resp.status;
+            if (resp.status === 200 && resp.data?.code === 0) {
+              authenticated = true;
+              const sessionsObj = resp.data?.data?.sessions;
+              if (sessionsObj && typeof sessionsObj === "object") {
+                sessionCount = Object.keys(sessionsObj).length;
+              }
+            } else if (resp.status === 401 || resp.status === 403) {
+              errorMsg = "Authentication failed — check routerUuid and agentSecret";
+            } else {
+              errorMsg =
+                resp.data?.message || `Agent returned HTTP ${resp.status}`;
+            }
+          } else {
+            errorMsg = "No response from agent callback URL";
+          }
+        } catch (fetchErr) {
+          errorMsg = fetchErr?.message || "Failed to connect to agent";
+        }
+      }
+
+      const latencyMs = Date.now() - startMs;
+
+      return makeResponse(c, RESPONSE_CODE.OK, {
+        reachable,
+        authenticated,
+        httpStatus,
+        latencyMs,
+        sessionCount,
+        error: errorMsg,
+        heartbeatOnline,
+        heartbeatTimestamp,
+        agentVersion: metric?.version || null,
+        ixInterfaces: Array.isArray(metric?.ixInterfaces)
+          ? metric.ixInterfaces
+          : null,
+      });
+    } catch (error) {
+      c.var.app.logger.getLogger("app").error(error);
+      return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);
+    }
   },
 };
