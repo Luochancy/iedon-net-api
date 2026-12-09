@@ -18,7 +18,7 @@ import { normalizeNetworkAsn, validExternalGrant } from './providers/openAuth/co
 import {
   browserSessionKey, isBrowserOrigin, matchesSessionVersion, readBrowserSession, validCsrf,
 } from './auth/browserSession.js';
-import { allowsLegacyBearer } from './auth/identityService.js';
+import { allowsLegacyBearer, hasAuthorizedActiveAsn } from './auth/identityService.js';
 
 export function requestMiddleware(app) {
   app.server.use(async (c, next) => {
@@ -42,10 +42,6 @@ export function requestMiddleware(app) {
 
     if (c.req.method === "OPTIONS") {
       return handlePreflightRequest(c, app.settings.preflightHeaders);
-    }
-
-    if (c.req.method === "GET" && isOtpReserveUrl(c.req.path, c.req.url)) {
-      return makeResponse(c, RESPONSE_CODE.OK, { otp: true });
     }
 
     if (c.req.method === "POST") {
@@ -82,7 +78,7 @@ export function requestMiddleware(app) {
         if (!['GET', 'HEAD'].includes(c.req.method) && !validCsrf(c, session)) {
           return makeResponse(c, RESPONSE_CODE.FORBIDDEN);
         }
-        if (!session.activeAsn) return makeResponse(c, RESPONSE_CODE.FORBIDDEN);
+        if (!hasAuthorizedActiveAsn(session)) return makeResponse(c, RESPONSE_CODE.FORBIDDEN);
         c.set('authSession', session);
         c.set('state', { asn: String(session.activeAsn), person: session.identity.profile.person });
         return await next();
@@ -137,12 +133,6 @@ function normalizePath(path) {
   return path.length > 1 ? path.replace(/\/+$/, "") : path;
 }
 
-function isOtpReserveUrl(path, url) {
-  const normalizedPath = normalizePath(getRequestPath(path, url));
-
-  return normalizedPath === "/reserve/otp";
-}
-
 function isPublicUrl(path, url) {
   const normalizedPath = normalizePath(getRequestPath(path, url));
 
@@ -153,7 +143,6 @@ function isPublicUrl(path, url) {
     ["/auth/providers", "/auth/session", "/auth/session/asn", "/auth/logout"].includes(normalizedPath) ||
     /^\/auth\/native\/(?:query|request|challenge)$/.test(normalizedPath) ||
     /^\/auth\/oidc\/[a-z0-9-]+\/(?:start|complete)$/.test(normalizedPath) ||
-    isOtpReserveUrl(path, url) ||
     normalizedPath.startsWith("/agent/") ||
     normalizedPath.startsWith("/list/") ||
     normalizedPath === "/metrics" ||

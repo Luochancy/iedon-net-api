@@ -52,15 +52,19 @@ export async function establishSession(app, previousKey, identity, evidence, asn
 
 export const contextVersion = session => `${session.contextId}.${session.version}`;
 
+export function hasAuthorizedActiveAsn(session) {
+  return Array.isArray(session?.asns) && session.asns.includes(session.activeAsn) && Boolean(session.activeAsn);
+}
+
 export function hasStrongRegistryProof(session) {
   return Boolean(session && session.activeAsn && ['ssh', 'pgp'].includes(session.evidence.type) &&
     session.evidence.asn === session.activeAsn && unixNow() - session.createdAt < STRONG_PROOF_TTL);
 }
 
 export async function isOperatorSession(app, session) {
-  if (!hasStrongRegistryProof(session)) return false;
+  if (!hasAuthorizedActiveAsn(session)) return false;
   const setting = await app.models.settings.findOne({ attributes: ['value'], where: { key: 'NET_ASN' } });
-  const value = String(setting?.dataValues?.value ?? '').replace(/^AS/i, '').trim();
+  const value = String(setting?.dataValues?.value ?? '').trim().replace(/^AS/i, '');
   return value === String(session.activeAsn);
 }
 

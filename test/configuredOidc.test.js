@@ -4,7 +4,7 @@ import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { calculatePKCECodeChallenge } from 'openid-client';
 import config from '../config.default.js';
 import { configuredOidcProviders, mapNetworkIdentity } from '../providers/openAuth/configuredOidc.js';
-import { configureBrowserAuth, isOperatorSession, unixNow } from '../auth/identityService.js';
+import { configureBrowserAuth, hasStrongRegistryProof, sessionKey, unixNow } from '../auth/identityService.js';
 import { inspectOidcResponse } from '../providers/openAuth/oidcResponse.js';
 import { DefaultTokenProvider } from '../providers/token/defaultTokenProvider.js';
 import { registerRoutes } from '../routes.js';
@@ -12,7 +12,7 @@ import { requestMiddleware } from '../request.js';
 
 const origin = 'https://peerhub.example.test';
 const issuer = 'https://id.example.test';
-const kioubitIssuer = 'https://kioubit.example.test';
+const kioubitIssuer = 'https://dn42.g-load.eu';
 const asn = 4242420101;
 const otherAsn = 4242420102;
 const redirectUri = `${origin}/openAuth/lyraid`;
@@ -48,6 +48,7 @@ beforeEach(async () => {
     models: {
       settings: { findOne: async () => ({ dataValues: { value: String(asn) } }) },
       peerPreferences: { findOne: async () => null },
+      bgpSessions: { findAll: async () => [] },
     },
     mail: { send: async (_to, _subject, html) => { mailbox = html; return true; } },
     configuredOidcProviders: providers,
@@ -183,11 +184,12 @@ test('publishes enabled provider metadata without client settings', async () => 
   ]);
 });
 
-test('Kioubit signs in through the public RS256 OIDC client alongside LyraID', async () => {
+test('Kioubit uses the granted ASN for peering and grants admin only to the operator ASN', async () => {
   const signing = await generateKeyPair('RS256');
   const publicKey = { ...await exportJWK(signing.publicKey), alg: 'RS256', kid: 'kioubit-test' };
   const fetchLyra = globalThis.fetch;
   let authorization;
+  let grantedAsn = otherAsn;
   globalThis.fetch = async (address, init) => {
     const url = new URL(address);
     if (url.origin !== kioubitIssuer) return fetchLyra(address, init);
@@ -210,46 +212,84 @@ test('Kioubit signs in through the public RS256 OIDC client alongside LyraID', a
     expect(form.get('redirect_uri')).toBe(kioubitRedirectUri);
     expect(await calculatePKCECodeChallenge(form.get('code_verifier'))).toBe(authorization.get('code_challenge'));
     const idToken = await new SignJWT({
-      nonce: authorization.get('nonce'), dn42: { asn: `AS${otherAsn}`, effective_mnt: 'TEST-MNT' },
+      nonce: authorization.get('nonce'), dn42: { asn: `AS${grantedAsn}`, effective_mnt: 'TEST-MNT' },
     }).setProtectedHeader({ alg: 'RS256', kid: publicKey.kid })
       .setIssuer(kioubitIssuer).setSubject('kioubit-subject').setAudience('test-public-client')
       .setIssuedAt().setExpirationTime('5m').sign(signing.privateKey);
     return Response.json({ token_type: 'Bearer', access_token: 'kioubit-test-access-token', id_token: idToken });
   };
 
+  async function startKioubit() {
+    const response = await post('start', {}, origin, 'kioubit');
+    expect(response.status).toBe(200);
+    const { data } = await response.json();
+    const authorizationUrl = new URL(data.authorizationUrl);
+    expect(authorizationUrl.href.startsWith(`${kioubitIssuer}/oauth2/auth?`)).toBe(true);
+    authorization = authorizationUrl.searchParams;
+    expect(authorization.get('scope')).toBe('openid dn42');
+    expect(authorization.get('code_challenge_method')).toBe('S256');
+    const query = `?${new URLSearchParams({ code: 'kioubit-approved', state: authorization.get('state') })}`;
+    return { query, binding: data.binding };
+  }
+
   const lyraCallback = await start();
-  const response = await post('start', {}, origin, 'kioubit');
-  expect(response.status).toBe(200);
-  const { data } = await response.json();
-  const authorizationUrl = new URL(data.authorizationUrl);
-  expect(authorizationUrl.href.startsWith(`${kioubitIssuer}/oauth2/auth?`)).toBe(true);
-  authorization = authorizationUrl.searchParams;
-  expect(authorization.get('scope')).toBe('openid dn42');
-  expect(authorization.get('code_challenge_method')).toBe('S256');
-  const query = `?${new URLSearchParams({ code: 'kioubit-approved', state: authorization.get('state') })}`;
-  const callback = { query, binding: data.binding };
+  const callback = await startKioubit();
   expect((await post('complete', callback)).status).toBe(400);
   const completion = await post('complete', callback, origin, 'kioubit');
   expect(completion.status).toBe(200);
   const cookie = requireCookie(completion);
-  expect((await currentSession(cookie))).toMatchObject({ activeAsn: otherAsn, profile: { person: 'TEST-MNT' } });
+  const peer = await currentSession(cookie);
+  expect(peer).toMatchObject({ activeAsn: otherAsn, profile: { person: 'TEST-MNT' }, capabilities: { admin: false } });
+  expect((await sessionRequest('/admin', cookie, peer, { action: 'enumSessions' })).status).toBe(403);
+
+  const filters = [];
+  app.models.bgpSessions = { findAll: async options => { filters.push(options.where); return []; } };
+  expect((await sessionRequest('/session', cookie, peer, { action: 'enum' })).status).toBe(200);
+  grantedAsn = asn;
+  const operatorCookie = requireCookie(await post('complete', await startKioubit(), origin, 'kioubit'));
+  const operator = await currentSession(operatorCookie);
+  expect(operator).toMatchObject({ activeAsn: asn, capabilities: { admin: true } });
+  expect((await sessionRequest('/admin', operatorCookie, operator, { action: 'enumSessions' })).status).toBe(200);
+  expect(filters).toEqual([{ asn: otherAsn }, undefined]);
+  expect((await sessionRequest('/settings', operatorCookie, operator, { action: 'password' })).status).toBe(403);
+
+  app.models.settings.findOne = async () => ({ dataValues: { value: `AS${otherAsn}` } });
+  expect((await currentSession(operatorCookie)).capabilities.admin).toBe(false);
+  expect((await sessionRequest('/admin', operatorCookie, operator, { action: 'enumSessions' })).status).toBe(403);
   expect((await post('complete', lyraCallback)).status).toBe(200);
 });
 
-test('verifies an ES256 transaction once and revokes a network-only browser session on logout', async () => {
+test('verifies an ES256 transaction once, grants operator access by ASN, and revokes it on logout', async () => {
   const callback = await start();
   const responses = await Promise.all([post('complete', callback), post('complete', callback)]);
   expect(responses.map(response => response.status).sort()).toEqual([200, 400]);
   expect(upstream.tokenRequests).toBe(1);
   const cookie = requireCookie(responses.find(response => response.ok));
   const session = await currentSession(cookie);
-  expect(session).toMatchObject({ authenticated: true, activeAsn: asn, capabilities: { admin: false } });
+  expect(session).toMatchObject({ authenticated: true, activeAsn: asn, capabilities: { admin: true } });
   expect((await sessionRequest('/whois', cookie, session)).status).toBe(200);
-  expect((await sessionRequest('/admin', cookie, session, { action: 'list' })).status).toBe(403);
+  expect((await sessionRequest('/admin', cookie, session, { action: 'enumSessions' })).status).toBe(200);
   expect((await sessionRequest('/settings', cookie, session, { action: 'password' })).status).toBe(403);
   expect((await app.server.request('/auth/logout', { method: 'POST', headers: { Cookie: cookie, Origin: origin }, body: '{}' })).status).toBe(403);
   expect((await sessionRequest('/auth/logout', cookie, session, {})).status).toBe(200);
   expect(await currentSession(cookie)).toEqual({ authenticated: false });
+  expect((await sessionRequest('/admin', cookie, session, { action: 'enumSessions' })).status).toBe(401);
+});
+
+test('rejects administrator requests with an expired session or an unauthorized Active ASN', async () => {
+  const cookie = requireCookie(await post('complete', await start()));
+  const session = await currentSession(cookie);
+  const key = sessionKey(cookie.slice(cookie.indexOf('=') + 1));
+  const stored = await app.redis.getData(key);
+
+  await app.redis.setDataEx(key, { ...stored, asns: [otherAsn] });
+  expect((await currentSession(cookie)).capabilities.admin).toBe(false);
+  expect((await sessionRequest('/admin', cookie, session, { action: 'enumSessions' })).status).toBe(403);
+  expect((await sessionRequest('/whois', cookie, session)).status).toBe(403);
+
+  await app.redis.setDataEx(key, { ...stored, expiresAt: unixNow() });
+  expect(await currentSession(cookie)).toEqual({ authenticated: false });
+  expect((await sessionRequest('/admin', cookie, session, { action: 'enumSessions' })).status).toBe(401);
 });
 
 test('an unbound browser or wrong issuer does not consume the legitimate callback', async () => {
@@ -278,16 +318,18 @@ test('selects only a consented ASN and rejects stale network requests after swit
   const callback = await start();
   const cookie = requireCookie(await post('complete', callback));
   const pending = await currentSession(cookie);
-  expect(pending).toMatchObject({ activeAsn: null, authorizedAsns: consented });
+  expect(pending).toMatchObject({ activeAsn: null, authorizedAsns: consented, capabilities: { admin: false } });
   expect((await sessionRequest('/whois', cookie, pending)).status).toBe(403);
   expect((await sessionRequest('/auth/session/asn', cookie, pending, { asn: 4242429999 })).status).toBe(403);
   const selection = await sessionRequest('/auth/session/asn', cookie, pending, { asn: otherAsn });
   expect(selection.status).toBe(200);
   const active = (await selection.json()).data;
-  expect(active.activeAsn).toBe(otherAsn);
+  expect(active).toMatchObject({ activeAsn: otherAsn, capabilities: { admin: false } });
   expect((await sessionRequest('/whois', cookie, pending)).status).toBe(409);
   expect((await sessionRequest('/whois', cookie, active)).status).toBe(200);
   expect((await sessionRequest('/auth/session/asn', cookie, pending, { asn })).status).toBe(409);
+  const operator = await sessionRequest('/auth/session/asn', cookie, active, { asn });
+  expect((await operator.json()).data).toMatchObject({ activeAsn: asn, capabilities: { admin: true } });
 });
 
 test('identity-only mode ignores an asserted ASN and denies network operations', async () => {
@@ -298,11 +340,14 @@ test('identity-only mode ignores an asserted ASN and denies network operations',
   ]);
   const cookie = requireCookie(await post('complete', await start()));
   const session = await currentSession(cookie);
-  expect(session).toMatchObject({ authenticated: true, activeAsn: null, authorizedAsns: [] });
+  expect(session).toMatchObject({ authenticated: true, activeAsn: null, authorizedAsns: [], capabilities: { admin: false } });
   expect((await sessionRequest('/whois', cookie, session)).status).toBe(403);
+  expect((await sessionRequest('/auth/session/asn', cookie, session, { asn })).status).toBe(403);
+  expect((await sessionRequest('/admin', cookie, session, { action: 'enumSessions' })).status).toBe(403);
 });
 
-test('native OTP masks delivery info and issues only one browser session', async () => {
+test('native OTP masks delivery info and issues one session with operator access for NET_ASN', async () => {
+  expect((await app.server.request('/reserve/otp')).status).toBe(401);
   const native = (stage, data) => app.server.request(`/auth/native/${stage}`, {
     method: 'POST', headers: { Origin: origin }, body: JSON.stringify(data),
   });
@@ -316,7 +361,11 @@ test('native OTP masks delivery info and issues only one browser session', async
   const responses = await Promise.all([native('challenge', input), native('challenge', input)]);
   expect(responses.map(response => response.status).sort()).toEqual([200, 400]);
   const cookie = requireCookie(responses.find(response => response.ok));
-  expect(await currentSession(cookie)).toMatchObject({ authenticated: true, activeAsn: asn, capabilities: { admin: false } });
+  const session = await currentSession(cookie);
+  expect(session).toMatchObject({ authenticated: true, activeAsn: asn, capabilities: { admin: true } });
+  expect((await sessionRequest('/reserve/otp', cookie, session)).status).toBe(404);
+  expect((await sessionRequest('/admin', cookie, session, { action: 'enumSessions' })).status).toBe(200);
+  expect((await sessionRequest('/settings', cookie, session, { action: 'password' })).status).toBe(403);
   expect((await app.server.request('/auth', { method: 'POST', body: '{"action":"open","type":"oidc"}' })).status).toBe(404);
 });
 
@@ -343,13 +392,12 @@ test('rejects duplicate security claims in protocol responses', async () => {
   await expect(inspectOidcResponse(response)).rejects.toThrow('Duplicate');
 });
 
-test('requires fresh local Registry key evidence for operator access', async () => {
+test('keeps fresh Registry key proof available for sensitive operations', () => {
   const session = { activeAsn: asn, createdAt: unixNow(), evidence: { type: 'ssh', asn } };
-  expect(await isOperatorSession(app, session)).toBe(true);
-  expect(await isOperatorSession(app, { ...session, evidence: { type: 'e-mail', asn } })).toBe(false);
-  expect(await isOperatorSession(app, { ...session, evidence: { type: 'oidc', asn } })).toBe(false);
-  expect(await isOperatorSession(app, { ...session, activeAsn: otherAsn })).toBe(false);
-  expect(await isOperatorSession(app, { ...session, createdAt: unixNow() - 901 })).toBe(false);
+  expect(hasStrongRegistryProof(session)).toBe(true);
+  expect(hasStrongRegistryProof({ ...session, evidence: { type: 'e-mail', asn } })).toBe(false);
+  expect(hasStrongRegistryProof({ ...session, activeAsn: otherAsn })).toBe(false);
+  expect(hasStrongRegistryProof({ ...session, createdAt: unixNow() - 901 })).toBe(false);
 });
 
 test('supports explicit protocol endpoints and rejects undeclared endpoint origins', async () => {
