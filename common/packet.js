@@ -20,7 +20,9 @@ export const RESPONSE_CODE = {
   BAD_REQUEST: 4,
   NOT_FOUND: 5,
   ROUTER_OPERATION_FAILED: 6,
-  ROUTER_NOT_AVAILABLE: 7
+  ROUTER_NOT_AVAILABLE: 7,
+  FORBIDDEN: 8,
+  CONFLICT: 9,
 };
 
 export function makeResponse(c, code, data) {
@@ -32,6 +34,8 @@ export function makeResponse(c, code, data) {
     case RESPONSE_CODE.UNAUTHORIZED: { message = 'unauthorized'; c.status(401); } break;
     case RESPONSE_CODE.BAD_REQUEST: { message = 'bad request'; c.status(400); } break;
     case RESPONSE_CODE.NOT_FOUND: { message = 'not found'; c.status(404); } break;
+    case RESPONSE_CODE.FORBIDDEN: { message = 'forbidden'; c.status(403); } break;
+    case RESPONSE_CODE.CONFLICT: { message = 'authentication context changed'; c.status(409); } break;
     case RESPONSE_CODE.ROUTER_OPERATION_FAILED: message = 'router operation failed'; break;
     case RESPONSE_CODE.ROUTER_NOT_AVAILABLE: message = 'router not available'; break;
   };

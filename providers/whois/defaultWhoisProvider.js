@@ -30,9 +30,9 @@ export class DefaultWhoisProvider {
     );
   }
 
-  async lookup(domainName) {
+  async lookup(domainName, options) {
     try {
-      return await this._lookup(domainName, this.whoisSettings.whois);
+      return await this._lookup(domainName, { ...this.whoisSettings.whois, ...options });
     } catch (error) {
       if (this.whoisSettings.logging) this.logger.error(error);
       return null;

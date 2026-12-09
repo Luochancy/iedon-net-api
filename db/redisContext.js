@@ -40,13 +40,65 @@ export async function useRedisContext(app, redisSettings) {
       data.attempts = (data.attempts or 0) + 1
 
       if data.attempts > tonumber(ARGV[1]) then
-        redis.call('DEL', KEYS[1])
         return cjson.encode({ status = 'locked' })
       end
 
       redis.call('SET', KEYS[1], cjson.encode(data), 'KEEPTTL')
       data.status = 'ok'
       return cjson.encode(data)
+    `,
+  });
+
+  redis.defineCommand("takeBoundAuthState", {
+    numberOfKeys: 1,
+    lua: `
+      local raw = redis.call('GET', KEYS[1])
+      if not raw or cjson.decode(raw).binding ~= ARGV[1] then
+        return nil
+      end
+      redis.call('DEL', KEYS[1])
+      return raw
+    `,
+  });
+
+  redis.defineCommand("readAuthSession", {
+    numberOfKeys: 1,
+    lua: `
+      local raw = redis.call('GET', KEYS[1])
+      if not raw then return nil end
+      local lifetime = cjson.decode(raw).expiresAt - tonumber(ARGV[1])
+      if lifetime <= 0 then
+        redis.call('DEL', KEYS[1])
+        return nil
+      end
+      local idle = math.min(lifetime, tonumber(ARGV[2]))
+      if redis.call('PTTL', KEYS[1]) < (idle - 60) * 1000 then
+        redis.call('EXPIRE', KEYS[1], idle)
+      end
+      return raw
+    `,
+  });
+
+  redis.defineCommand("selectAuthSessionAsn", {
+    numberOfKeys: 1,
+    lua: `
+      local raw = redis.call('GET', KEYS[1])
+      if not raw then return nil end
+      local session = cjson.decode(raw)
+      if session.version ~= tonumber(ARGV[1]) or session.expiresAt <= tonumber(ARGV[3]) then
+        return nil
+      end
+      local target = tonumber(ARGV[2])
+      for _, asn in ipairs(session.asns) do
+        if asn == target then
+          session.activeAsn = target
+          session.version = session.version + 1
+          local updated = cjson.encode(session)
+          redis.call('SET', KEYS[1], updated, 'KEEPTTL')
+          return updated
+        end
+      end
+      return nil
     `,
   });
 
@@ -118,6 +170,22 @@ export async function useRedisContext(app, redisSettings) {
     `,
   });
 
+  function logRedisFailure(message, key, error) {
+    if (key.startsWith('auth:') || key.startsWith('authreq:') || key.startsWith('authpwfail:')) {
+      dbLogger.error(`${message} authentication state.`);
+    } else {
+      dbLogger.error(`${message} redis key ${key}:`, error);
+    }
+  }
+
+  async function authStorage(command, ...args) {
+    try {
+      return await redis[command](...args);
+    } catch {
+      throw new Error('Authentication storage unavailable');
+    }
+  }
+
   app.redis = {
     setData: async (key, data) => {
       try {
@@ -126,7 +194,7 @@ export async function useRedisContext(app, redisSettings) {
           JSON.stringify(data)
         ) === "OK";
       } catch (err) {
-        dbLogger.error(`Error writing data to redis for key ${key}:`, err);
+        logRedisFailure('Error writing', key, err);
         return false;
       }
     },
@@ -139,7 +207,7 @@ export async function useRedisContext(app, redisSettings) {
           ttlSeconds
         ) === "OK";
       } catch (err) {
-        dbLogger.error(`Error writing data to redis for key ${key}:`, err);
+        logRedisFailure('Error writing', key, err);
         return false;
       }
     },
@@ -148,7 +216,7 @@ export async function useRedisContext(app, redisSettings) {
         const result = await redis.get(key);
         return result ? JSON.parse(result) : null;
       } catch (err) {
-        dbLogger.error(`Error fetching data from redis for key ${key}:`, err);
+        logRedisFailure('Error reading', key, err);
         return null;
       }
     },
@@ -157,16 +225,29 @@ export async function useRedisContext(app, redisSettings) {
         const result = await redis.consumeAuthState(key, maxAttempts);
         return result ? JSON.parse(result) : { status: "missing" };
       } catch (err) {
-        dbLogger.error(`Error consuming auth state for key ${key}:`, err);
+        logRedisFailure('Error consuming', key, err);
         // Fail closed: a redis error must never be treated as a passed check.
         return { status: "error" };
       }
     },
+    takeBoundAuthState: async (key, binding) => {
+      const result = await authStorage('takeBoundAuthState', key, binding);
+      return result ? JSON.parse(result) : null;
+    },
+    readAuthSession: async (key, now, idle) => {
+      const result = await authStorage('readAuthSession', key, now, idle);
+      return result ? JSON.parse(result) : null;
+    },
+    selectAuthSessionAsn: async (key, version, asn, now) => {
+      const result = await authStorage('selectAuthSessionAsn', key, version, asn, now);
+      return result ? JSON.parse(result) : null;
+    },
+    revokeAuthSession: key => authStorage('del', key),
     deleteData: async (key) => {
       try {
         return await redis.del(key) > 0;
       } catch (err) {
-        dbLogger.error(`Error deleting data from redis for key ${key}:`, err);
+        logRedisFailure('Error deleting', key, err);
         return false;
       }
     },
@@ -190,7 +271,7 @@ export async function useRedisContext(app, redisSettings) {
       try {
         return Number(await redis.incrWithExpire(key, ttlSeconds));
       } catch (err) {
-        dbLogger.error(`Error incrementing counter for key ${key}:`, err);
+        logRedisFailure('Error incrementing', key, err);
         return null;
       }
     },

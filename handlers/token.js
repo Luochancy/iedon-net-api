@@ -25,6 +25,7 @@ import { makeResponse, RESPONSE_CODE } from "../common/packet.js";
 */
 
 export default async function (c) {
+  if (c.var.authSession) return makeResponse(c, RESPONSE_CODE.FORBIDDEN);
   if (nullOrEmpty(c.var.state) || nullOrEmpty(c.var.state.asn)) {
     return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);
   }
@@ -35,6 +36,7 @@ export default async function (c) {
   if (typeof c.var.state.person === "string" && c.var.state.person.length > 0) {
     payload.person = c.var.state.person;
   }
+  if (c.var.state.externalOidc) payload.externalOidc = c.var.state.externalOidc;
 
   const nextToken = await c.var.app.token.generateToken(payload);
 

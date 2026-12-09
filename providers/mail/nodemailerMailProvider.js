@@ -33,16 +33,14 @@ export class NodemailerMailProvider extends DefaultMailProvider {
       if (passthrough) Object.assign(options, passthrough);
       this.transporter.sendMail(
         options,
-        (error, info) => {
+        error => {
           if (error) {
-            if (this.mailSettings.logging) this.logger.error(error);
+            if (this.mailSettings.logging) this.logger.error('Mail delivery failed.');
             resolve(false);
             return;
           }
           if (this.mailSettings.logging)
-            this.logger.info(
-              `Successfully sent mail to "${to}", subject: "${subject}", response: ${info.response}`
-            );
+            this.logger.info('Mail delivered.');
           resolve(true);
         }
       );

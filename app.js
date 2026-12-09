@@ -29,7 +29,8 @@ import { useFetch } from './providers/fetch/fetch.js'
 import { useToken } from './providers/token/token.js';
 import { useDbContext } from './db/dbContext.js';
 import { useRedisContext } from './db/redisContext.js';
-import { useOpenAuth } from './providers/openAuth/openAuth.js';
+import { configuredOidcProviders } from './providers/openAuth/configuredOidc.js';
+import { configureBrowserAuth, allowsLegacyBearer } from './auth/identityService.js';
 import { useProbeServer } from './providers/probeServer/probeServer.js';
 
 import { registerRoutes } from './routes.js';
@@ -57,6 +58,30 @@ registerRoutes(app);
     await useLogger(app, localSettings.loggerSettings);
     const appLogger = app.logger.getLogger('app');
     appLogger.info(`${pkg.name}/${pkg.version} started.`);
+    app.browserAuth = configureBrowserAuth({
+      browserOrigin: process.env.PEERHUB_BROWSER_ORIGIN,
+      legacyBearerUntil: process.env.PEERHUB_LEGACY_BEARER_UNTIL,
+      ...app.settings.auth,
+    });
+    app.configuredOidcProviders = configuredOidcProviders(
+      app.settings.auth?.providers ?? app.settings.openAuthSettings?.oidcProviders,
+      app.settings.auth?.claimsAdapters,
+    );
+    for (const provider of app.configuredOidcProviders.values()) {
+      if (provider.origin !== app.browserAuth.origin) throw new Error(`Unexpected callback origin for ${provider.id}`);
+    }
+    const tokenSecret = app.settings.tokenSettings?.jwt?.secret;
+    if (allowsLegacyBearer(app) && (typeof tokenSecret !== 'string' ||
+        Buffer.byteLength(tokenSecret) < 32 || tokenSecret.startsWith('__DEMO'))) {
+      throw new Error('Legacy Bearer support requires a production API signing secret of at least 32 bytes');
+    }
+    if (app.settings.mailSettings.enableLoginByMail) {
+      const secret = app.settings.authHandler.stateSignSecret;
+      if ((app.settings.mailSettings.provider || 'default') === 'default' || typeof secret !== 'string' ||
+          Buffer.byteLength(secret) < 32 || secret.startsWith('__DEMO')) {
+        throw new Error('Email OTP requires an SMTP provider and a production OTP secret of at least 32 bytes');
+      }
+    }
 
     // Initialize dependencies
     await Promise.all([
@@ -65,9 +90,9 @@ registerRoutes(app);
       useMail(app, app.settings.mailSettings),
       useWhois(app, app.settings.whoisSettings),
       useFetch(app, app.settings.fetchSettings),
-      useToken(app, app.settings.tokenSettings),
-      useOpenAuth(app, app.settings.openAuthSettings)
+      ...(allowsLegacyBearer(app) ? [useToken(app, app.settings.tokenSettings)] : []),
     ]);
+    if (allowsLegacyBearer(app) && !app.token) throw new Error('Legacy Bearer token provider unavailable');
 
     await useProbeServer(app, app.settings.probeServerSettings);
 

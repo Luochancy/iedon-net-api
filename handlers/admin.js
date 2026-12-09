@@ -25,7 +25,6 @@ import {
   queryPeeringSession,
   generalAgentHandler,
   isUserAdmin,
-  invalidateNetAsnCache,
   extractIxId,
 } from "./services/peeringService.js";
 import {
@@ -38,7 +37,7 @@ import sequelize from "sequelize";
 
 export default async function (c) {
   if (!(await isUserAdmin(c))) {
-    return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+    return makeResponse(c, RESPONSE_CODE.FORBIDDEN);
   }
   const action = c.var.body.action;
   return typeof action === "string" && Object.hasOwn(handlers, action)
@@ -418,7 +417,6 @@ const handlers = {
         { value: maintenanceText || null },
         { where: { key: "MAINTENANCE_TEXT" } }
       );
-      invalidateNetAsnCache();
     } catch (error) {
       c.var.app.logger.getLogger("app").error(error);
       return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);

@@ -14,6 +14,7 @@ See the LICENSE file in the project root for details.
 */
 import { makeResponse, RESPONSE_CODE } from "../common/packet.js";
 import { nullOrEmpty, bcryptGenSalt, bcryptGenHash } from "../common/helper.js";
+import { hasStrongRegistryProof } from '../auth/identityService.js';
 
 export default async function (c) {
   const action = c.var.body.action;
@@ -24,6 +25,7 @@ export default async function (c) {
 }
 
 async function password(c) {
+  if (!hasStrongRegistryProof(c.var.authSession)) return makeResponse(c, RESPONSE_CODE.FORBIDDEN);
   let success = false;
   try {
 

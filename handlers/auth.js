@@ -15,24 +15,24 @@ See the LICENSE file in the project root for details.
 import { makeResponse, RESPONSE_CODE } from "../common/packet.js";
 import {
   nullOrEmpty,
-  signAsync,
-  verifyAsync,
   getRandomCode,
   getRandomBase64,
   getRandomOTP,
   bcryptCompare,
   ASN_MIN,
   ASN_MAX,
-  MAIL_REGEX,
 } from "../common/helper.js";
 import { spawn } from "child_process";
-import { randomUUID, timingSafeEqual } from "crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "crypto";
 import { writeFile, unlink } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 
 import * as openpgp from "openpgp";
 import { sendAuthMail } from "./services/mailService.js";
+import { queryAuthMethods, SupportedAuthType } from '../auth/registryCredentials.js';
+import { allowsLegacyBearer, newOpaqueId } from '../auth/identityService.js';
+import { establishBrowserSession, isBrowserOrigin } from '../auth/browserSession.js';
 
 /*
     "REQUEST": {
@@ -81,30 +81,19 @@ import { sendAuthMail } from "./services/mailService.js";
 */
 
 export default async function (c) {
-  const action = c.var.body.action;
-  switch (action) {
-    case "query":
-      return await query(c);
-    case "request":
-      return await request(c);
-    case "challenge":
-      return await challenge(c);
-    case "open":
-      return await open(c);
-    default:
-      return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+  if (!allowsLegacyBearer(c.var.app)) return makeResponse(c, RESPONSE_CODE.NOT_FOUND);
+  switch (c.var.body.action) {
+    case "query": return query(c);
+    case "request": return request(c);
+    case "challenge": return challenge(c);
+    default: return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
   }
 }
 
-const SupportedAuthType = {
-  PASSWORD: 0,
-  PGP_ASCII_ARMORED_CLEAR_SIGN: 1,
-  EMAIL: 2,
-  SSH: 3,
-};
+export const nativeRoute = handler => c => isBrowserOrigin(c)
+  ? handler(c, true)
+  : makeResponse(c, RESPONSE_CODE.FORBIDDEN);
 
-// Pending challenges live in redis rather than inside the signed state, which is
-// signed but NOT encrypted. Keep the TTL in step with authHandler.stateSignOptions.
 const AUTH_STATE_TTL_SECONDS = 600; // 10 minutes
 const AUTH_STATE_MAX_ATTEMPTS = 5;
 const AUTH_REQUEST_LIMIT_WINDOW_SECONDS = 600; // 10 minutes
@@ -112,7 +101,10 @@ const AUTH_REQUEST_LIMIT_MAX = 10;
 const PASSWORD_FAIL_LIMIT_WINDOW_SECONDS = 900; // 15 minutes
 const PASSWORD_FAIL_LIMIT_MAX = 10;
 
-const authStateKey = (stateId) => `authstate:${stateId}`;
+const handlePattern = /^[A-Za-z0-9_-]{43}$/;
+const authStateKey = (stage, id) => `auth:native:${stage}:${createHash('sha256').update(id).digest('hex')}`;
+const otpDigest = (c, id, code) => createHmac('sha256', c.var.app.settings.authHandler.stateSignSecret)
+  .update(id).update(':').update(code).digest('hex');
 
 function checkAsn(asn) {
   if (nullOrEmpty(asn)) return false;
@@ -124,244 +116,31 @@ function checkAsn(asn) {
   return true;
 }
 
-async function queryAuthMethods(c, asn) {
-  let availableAuthMethods = [];
-  const addAuthMethods = (element) => {
-    if (
-      !availableAuthMethods.some(
-        (entry) => entry.type === element.type && entry.data === element.data
-      )
-    ) {
-      availableAuthMethods.push(element);
-    }
-  };
-
-  const findAndAddAuthMethods = async (whoisData) => {
-    if (!whoisData || typeof whoisData !== "object") {
-      return { person: "", adminC: null, mntBy: null };
-    }
-    const person = typeof whoisData.person === "string" ? whoisData.person.trim() : "";
-
-    const addAuthMethod = (type, data) => {
-      addAuthMethods({
-        id: availableAuthMethods.length,
-        type,
-        data:
-          type === SupportedAuthType.EMAIL
-            ? data.trim().toLowerCase()
-            : data.trim(),
-      });
-    };
-
-    if (c.var.app.settings.mailSettings.enableLoginByMail) {
-      const possibleEmailEntries = ["contact", "e-mail", "email", "mail"];
-
-      for (const key of possibleEmailEntries) {
-        const values = Array.isArray(whoisData[key])
-          ? whoisData[key]
-          : whoisData[key]
-          ? [whoisData[key]]
-          : [];
-
-        for (const value of values) {
-          const matches = value.trim().toLowerCase().match(MAIL_REGEX);
-          if (matches)
-            matches.forEach((mail) =>
-              addAuthMethod(SupportedAuthType.EMAIL, mail)
-            );
-        }
-      }
-    }
-
-    const pgpFingerprints = Array.isArray(whoisData["pgp-fingerprint"])
-      ? whoisData["pgp-fingerprint"]
-      : whoisData["pgp-fingerprint"]
-      ? [whoisData["pgp-fingerprint"]]
-      : [];
-
-    pgpFingerprints.forEach((fingerprint) => {
-      if (fingerprint.trim()) {
-        addAuthMethod(
-          SupportedAuthType.PGP_ASCII_ARMORED_CLEAR_SIGN,
-          fingerprint
-        );
-      }
-    });
-
-    const sshPublicKeys = Array.isArray(whoisData["ssh-public-key"])
-      ? whoisData["ssh-public-key"]
-      : whoisData["ssh-public-key"]
-      ? [whoisData["ssh-public-key"]]
-      : [];
-
-    sshPublicKeys.forEach((sshKey) => {
-      if (sshKey.trim()) {
-        addAuthMethod(SupportedAuthType.SSH, sshKey.trim());
-      }
-    });
-
-    const authEntries = Array.isArray(whoisData.auth)
-      ? whoisData.auth
-      : whoisData.auth
-      ? [whoisData.auth]
-      : [];
-
-    // DN42 registry stores auth credentials in `auth:` attributes, e.g.
-    //   auth: pgp-fingerprint AABBCC...
-    //   auth: ssh-ed25519 AAAAC3Nza... user@host
-    for (const auth of authEntries) {
-      const line = auth.trim();
-      const splits = line.split(/\s+/);
-      const scheme = splits[0]?.trim() || "";
-
-      if (scheme === "pgp-fingerprint" && splits[1]) {
-        addAuthMethod(
-          SupportedAuthType.PGP_ASCII_ARMORED_CLEAR_SIGN,
-          splits[1]
-        );
-      } else if (
-        /^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-|sk-(ssh-ed25519|ecdsa))/.test(
-          scheme
-        ) &&
-        splits[1]
-      ) {
-        // Store the full public key line (type + base64 [+ comment]); the SSH
-        // challenge handler splits it back into type/key to build allowed_signers.
-        addAuthMethod(SupportedAuthType.SSH, line);
-      }
-    }
-
-    return {
-      person,
-      adminC: whoisData["admin-c"],
-      mntBy: whoisData["mnt-by"],
-    };
-  };
-
-  const originalHash = await c.var.app.models.peerPreferences.findOne({
-    attributes: ["password"],
-    where: {
-      asn: Number(asn),
-    },
-  });
-
-  if (originalHash && originalHash.dataValues.password)
-    addAuthMethods({
-      id: availableAuthMethods.length,
-      type: SupportedAuthType.PASSWORD,
-    });
-
-  let _person = "";
-  try {
-    const asnWhois = await c.var.app.whois.lookup(`AS${asn}`);
-    const { person, adminC, mntBy } = await findAndAddAuthMethods(
-      parseWhois(asnWhois)
-    );
-    _person = person;
-
-    const _adminCArr =
-      typeof adminC === "string"
-        ? [adminC]
-        : Array.isArray(adminC)
-        ? adminC
-        : [];
-    const _mntByArr =
-      typeof mntBy === "string" ? [mntBy] : Array.isArray(mntBy) ? mntBy : [];
-
-    const lookup = async (arr) => {
-      for (const item of arr) {
-        const { person } = await findAndAddAuthMethods(
-          parseWhois(await c.var.app.whois.lookup(item))
-        );
-        if (person) _person = person;
-      }
-    };
-
-    // Run both lookups in parallel using Promise.all()
-    await Promise.all([lookup(_adminCArr), lookup(_mntByArr)]);
-  } catch (error) {
-    c.var.app.logger
-      .getLogger("app")
-      .error(`Error during ASN lookup or processing: ${error.message}`, error);
-  }
-
-  if (_person === "") _person = `AS${asn}`;
-
-  return {
-    person: _person,
-    availableAuthMethods,
-  };
-}
-
-async function query(c) {
-  if (!checkAsn(c.var.body.asn))
-    return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+export async function query(c, browser = false) {
+  if (!checkAsn(c.var.body.asn)) return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
   const asn = String(Number(String(c.var.body.asn).trim()));
-
-  let { person, availableAuthMethods } = await queryAuthMethods(c, asn);
-
-  let authState = "";
-  try {
-    authState = await signAsync(
-      {
-        asn,
-        person,
-        availableAuthMethods,
-      },
-      c.var.app.settings.authHandler.stateSignSecret,
-      c.var.app.settings.authHandler.stateSignOptions
-    );
-  } catch (error) {
-    availableAuthMethods = [];
-    c.var.app.logger.getLogger("app").error(error);
-  }
+  const { person, availableAuthMethods, unavailable } = await queryAuthMethods(c.var.app, asn);
+  if (unavailable) return makeResponse(c, RESPONSE_CODE.SERVICE_UNAVAILABLE);
+  const authState = newOpaqueId();
+  if (!await c.var.app.redis.setDataEx(authStateKey('methods', authState), {
+    asn, person, availableAuthMethods, browser,
+  }, AUTH_STATE_TTL_SECONDS)) return makeResponse(c, RESPONSE_CODE.SERVICE_UNAVAILABLE);
   return makeResponse(c, RESPONSE_CODE.OK, {
-    person,
-    authState,
-    availableAuthMethods,
+    person, authState,
+    availableAuthMethods: browser ? availableAuthMethods.map(method => method.type === SupportedAuthType.EMAIL
+      ? { ...method, data: method.data.replace(/^(.).*(@[^@]+)$/, '$1***$2') }
+      : method) : availableAuthMethods,
   });
 }
 
-async function request(c) {
-  let authState = c.var.body.authState;
-  let authMethod = c.var.body.authMethod;
-  if (
-    c.var.body.action !== "request" ||
-    nullOrEmpty(authState) ||
-    typeof authState !== "string" ||
-    nullOrEmpty(authMethod) ||
-    typeof authMethod !== "number" ||
-    !Number.isInteger(authMethod) ||
-    authMethod < 0
-  ) {
+export async function request(c, browser = false) {
+  const { authState: handle, authMethod: methodId } = c.var.body;
+  if (typeof handle !== 'string' || !handlePattern.test(handle) || !Number.isInteger(methodId) || methodId < 0) {
     return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
   }
-
-  try {
-    authState = await verifyAsync(
-      authState,
-      c.var.app.settings.authHandler.stateSignSecret,
-      c.var.app.settings.authHandler.stateSignOptions
-    );
-    if (
-      !Array.isArray(authState.availableAuthMethods) ||
-      authMethod >= authState.availableAuthMethods.length
-    ) {
-      c.var.app.logger.getLogger("auth").error(
-        `AS${authState.asn} - Requested auth method index ${authMethod} is out of range.`
-      );
-      return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
-    }
-  } catch {
-    c.var.app.logger.getLogger("auth").error("Rejected invalid auth state during request.");
-    return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
-  }
-
-  const matchedMethod = authState.availableAuthMethods.find((m) => m.id === authMethod);
-  if (!matchedMethod) {
-    return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
-  }
-  authMethod = matchedMethod;
+  const authState = await c.var.app.redis.getData(authStateKey('methods', handle));
+  const authMethod = authState?.availableAuthMethods?.find(method => method.id === methodId);
+  if (!authMethod || authState.browser !== browser) return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
 
   // Per-ASN request rate limiting to prevent unlimited stateId minting (password brute force / email bombing)
   if (
@@ -372,7 +151,7 @@ async function request(c) {
       `authreq:${authState.asn}:${authMethod.type}`,
       AUTH_REQUEST_LIMIT_WINDOW_SECONDS
     );
-    if (reqCount !== null && reqCount > AUTH_REQUEST_LIMIT_MAX) {
+    if (reqCount === null || reqCount > AUTH_REQUEST_LIMIT_MAX) {
       c.var.app.logger
         .getLogger("auth")
         .warn(`AS${authState.asn} - Auth request rate limit exceeded for type ${authMethod.type}.`);
@@ -398,21 +177,13 @@ async function request(c) {
     authChallenge = code;
   }
 
-  // The state returned below is signed, not encrypted - anything placed in it is
-  // readable by whoever requested it. For e-mail sign-in the code is the only
-  // secret, so it is kept server side and referenced by an unguessable id.
-  const stateId = randomUUID();
-  const stateStored = await c.var.app.redis.setDataEx(
-    authStateKey(stateId),
-    { code, asn: authState.asn, type: authMethod.type },
-    AUTH_STATE_TTL_SECONDS
-  );
-  if (!stateStored) {
-    c.var.app.logger
-      .getLogger("app")
-      .error("Failed to persist pending auth state to redis.");
-    return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);
-  }
+  const stateId = newOpaqueId();
+  const stateKey = authStateKey(browser ? 'browser' : 'legacy', stateId);
+  const stored = await c.var.app.redis.setDataEx(stateKey, {
+    asn: authState.asn, person: authState.person, authMethod,
+    code: authMethod.type === SupportedAuthType.EMAIL ? otpDigest(c, stateId, code) : code,
+  }, AUTH_STATE_TTL_SECONDS);
+  if (!stored) return makeResponse(c, RESPONSE_CODE.SERVICE_UNAVAILABLE);
 
   // Send the mail only once the challenge is safely stored, otherwise the user
   // would receive a code that can never be redeemed.
@@ -424,7 +195,7 @@ async function request(c) {
       code
     );
     if (!mailSent) {
-      await c.var.app.redis.deleteData(authStateKey(stateId));
+      await c.var.app.redis.deleteData(stateKey);
       c.var.app.logger
         .getLogger("auth")
         .error(`AS${authState.asn} - Failed to send authentication email.`);
@@ -432,90 +203,20 @@ async function request(c) {
     }
   }
 
-  try {
-    authState = await signAsync(
-      {
-        asn: authState.asn,
-        person: authState.person,
-        authMethod,
-        stateId,
-      },
-      c.var.app.settings.authHandler.stateSignSecret,
-      c.var.app.settings.authHandler.stateSignOptions
-    );
-  } catch (error) {
-    authChallenge = "";
-    c.var.app.logger.getLogger("app").error(error);
-  }
-
-  if (authChallenge === "") authState = "";
-  return makeResponse(c, RESPONSE_CODE.OK, {
-    authState,
-    authChallenge,
-  });
+  return makeResponse(c, RESPONSE_CODE.OK, { authState: stateId, authChallenge });
 }
 
-async function challenge(c) {
-  let authState = c.var.body.authState;
-  const authData = c.var.body.data;
-  if (
-    c.var.body.action !== "challenge" ||
-    nullOrEmpty(authState) ||
-    typeof authState !== "string"
-  ) {
-    return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
-  }
-
-  try {
-    authState = await verifyAsync(
-      authState,
-      c.var.app.settings.authHandler.stateSignSecret,
-      c.var.app.settings.authHandler.stateSignOptions
-    );
-  } catch {
-    return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
-  }
-
-  // Redeem the pending challenge. This burns one attempt and fails closed when
-  // the state expired, was already used, or ran out of attempts.
-  if (nullOrEmpty(authState.stateId) || typeof authState.stateId !== "string")
-    return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
-
-  const stateKey = authStateKey(authState.stateId);
-  const pendingState = await c.var.app.redis.consumeAuthState(
-    stateKey,
-    AUTH_STATE_MAX_ATTEMPTS
-  );
-
-  if (pendingState.status !== "ok") {
-    if (pendingState.status === "locked")
-      c.var.app.logger
-        .getLogger("auth")
-        .error(
-          `AS${authState.asn} - Authentication state discarded after ${AUTH_STATE_MAX_ATTEMPTS} failed attempts.`
-        );
-    else
-      c.var.app.logger.getLogger("auth").error(
-        `AS${authState.asn} - Authentication state not redeemable (${pendingState.status}).`
-      );
-    return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
-  }
-
-  // Defense in depth: the id is unguessable, but never let a state be redeemed
-  // for an ASN other than the one it was issued for.
-  if (String(pendingState.asn) !== String(authState.asn)) {
-    c.var.app.logger.getLogger("auth").error(
-      `AS${authState.asn} - Authentication state ASN mismatch.`
-    );
-    await c.var.app.redis.deleteData(stateKey);
-    return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
-  }
+export async function challenge(c, browser = false) {
+  const { authState: handle, data: authData } = c.var.body;
+  if (typeof handle !== 'string' || !handlePattern.test(handle)) return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+  const stateKey = authStateKey(browser ? 'browser' : 'legacy', handle);
+  const authState = await c.var.app.redis.consumeAuthState(stateKey, AUTH_STATE_MAX_ATTEMPTS);
+  if (authState.status !== 'ok') return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
 
   let authResult = false;
-  let token = "";
-  let authMethod = "";
-  const type = authState.authMethod.type;
-  const code = pendingState.code;
+  let authMethod = '';
+  const { type } = authState.authMethod;
+  const { code } = authState;
 
   if (type === SupportedAuthType.PASSWORD) {
     authMethod = "password";
@@ -523,8 +224,8 @@ async function challenge(c) {
       return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
 
     const pwFailKey = `authpwfail:${authState.asn}`;
-    const existingFails = Number(await c.var.app.redis.getInstance().get(pwFailKey)) || 0;
-    if (existingFails >= PASSWORD_FAIL_LIMIT_MAX) {
+    const attempts = await c.var.app.redis.incrWithExpire(pwFailKey, PASSWORD_FAIL_LIMIT_WINDOW_SECONDS);
+    if (attempts === null || attempts > PASSWORD_FAIL_LIMIT_MAX) {
       c.var.app.logger.getLogger("auth").warn(
         `AS${authState.asn} - Password authentication temporarily locked due to repeated failures.`
       );
@@ -543,7 +244,6 @@ async function challenge(c) {
         authResult = true;
         await c.var.app.redis.deleteData(pwFailKey);
       } else {
-        await c.var.app.redis.incrWithExpire(pwFailKey, PASSWORD_FAIL_LIMIT_WINDOW_SECONDS);
         c.var.app.logger.getLogger("auth").debug(
           `AS${authState.asn} - Password authentication rejected.`
         );
@@ -556,8 +256,10 @@ async function challenge(c) {
     if (nullOrEmpty(authData) || typeof authData !== "string")
       return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
     // Strip spaces so codes copied in grouped form ("ABCD EFGH") still match
-    const provided = Buffer.from(authData.replace(/\s+/g, "").toUpperCase(), "utf8");
-    const expected = Buffer.from(String(code || "").toUpperCase(), "utf8");
+    const entered = authData.replace(/\s+/g, '').toUpperCase();
+    if (!/^[A-Z0-9]{8}$/.test(entered)) return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+    const provided = Buffer.from(otpDigest(c, handle, entered), 'hex');
+    const expected = Buffer.from(code, 'hex');
     if (provided.length === expected.length && timingSafeEqual(provided, expected)) {
       authResult = true;
     } else {
@@ -680,120 +382,23 @@ async function challenge(c) {
     }
   }
 
-  if (authResult) {
-    // Single use: a redeemed challenge must not be replayable within its TTL.
-    await c.var.app.redis.deleteData(stateKey);
-    token = await c.var.app.token.generateToken({
-      asn: authState.asn,
-      person: authState.person,
-    });
-    c.var.app.logger
-      .getLogger("auth")
-      .info(
-        `AS${authState.asn} - Authentication successful via ${
-          authMethod || "<Unknown>"
-        }.`
-      );
-  }
+  if (!authResult) return makeResponse(c, RESPONSE_CODE.OK, { authResult: false, token: '' });
+  if (!await c.var.app.redis.deleteData(stateKey)) return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
 
-  return makeResponse(c, RESPONSE_CODE.OK, { authResult, token });
-}
-
-function parseWhois(whoisText) {
-  if (!whoisText) return null;
-  // Split the WHOIS text by new lines
-  const lines = whoisText.split("\n");
-
-  // Initialize a null-prototype object to avoid Object.prototype key collisions
-  const parsedData = Object.create(null);
-
-  // Iterate through each line
-  lines.forEach((line) => {
-    // Trim any leading/trailing whitespace
-    line = line.trim();
-
-    // Skip comments (lines starting with %)
-    if (line.startsWith("%") || line === "") {
-      return;
+  const { asn, person } = authState;
+  if (browser) {
+    const activeAsn = Number(asn);
+    const profile = { person };
+    if (type === SupportedAuthType.EMAIL) profile.email = authState.authMethod.data;
+    const identity = { kind: 'registry', asn: activeAsn, profile };
+    const evidence = { type: authMethod, asn: activeAsn };
+    if (!await establishBrowserSession(c, identity, evidence, [activeAsn], activeAsn)) {
+      return makeResponse(c, RESPONSE_CODE.SERVICE_UNAVAILABLE);
     }
-
-    // Split the line into key and value by the first occurrence of ":"
-    const [key, ...valueParts] = line.split(":");
-
-    // Join the value parts back together and trim any extra spaces
-    const value = valueParts.join(":").trim();
-
-    // If the key already exists in the parsedData, convert it into an array (to handle multiple values for the same key)
-    if (parsedData[key]) {
-      if (Array.isArray(parsedData[key])) {
-        parsedData[key].push(value);
-      } else {
-        parsedData[key] = [parsedData[key], value];
-      }
-    } else {
-      parsedData[key] = value;
-    }
-  });
-
-  return parsedData;
-}
-
-async function open(c) {
-  const type = c.var.body.type;
-  if (!type || typeof type !== "string") return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
-
-  if (!Object.hasOwn(c.var.app.openAuthProviders, type)) {
-    return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
+    return makeResponse(c, RESPONSE_CODE.OK, { authResult: true });
   }
-  const authProvider = c.var.app.openAuthProviders[type];
-  if (!authProvider || typeof authProvider.authenticate !== "function") {
-    return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
-  }
-
-  let token = "";
-  let asn = 0;
-  let authResult = false;
-  let _person = "";
-  let _email = "";
-  const result = await authProvider.authenticate(c.var.body.data);
-  if (result && result.asn !== undefined && result.asn !== null) {
-    const normalizedAsn = String(result.asn).replace(/^AS/i, "").trim();
-    asn = checkAsn(normalizedAsn) ? Number(normalizedAsn) : 0;
-    if (!asn) {
-      c.var.app.logger
-        .getLogger("app")
-        .error(`Failed to get valid ASN from Open Auth provider(${type}).`);
-    } else {
-      const { person, email } = result;
-      if (person && email) {
-        _person = person;
-        _email = email;
-      } else {
-        const query = await queryAuthMethods(c, asn.toString());
-        _person = query.person;
-        query.availableAuthMethods.forEach((m) => {
-          if (m && m.type === SupportedAuthType.EMAIL && m.data)
-            _email = m.data;
-        });
-      }
-
-      authResult = true;
-      token = await c.var.app.token.generateToken({
-        asn: asn.toString(),
-        person: _person,
-      });
-
-      c.var.app.logger
-        .getLogger("auth")
-        .info(`AS${asn} - Authentication successful via Open Auth(${type}).`);
-    }
-  }
-
-  return makeResponse(c, RESPONSE_CODE.OK, {
-    authResult,
-    token,
-    asn,
-    person: _person,
-    email: _email,
-  });
+  const token = await c.var.app.token.generateToken({ asn, person });
+  return token
+    ? makeResponse(c, RESPONSE_CODE.OK, { authResult: true, token })
+    : makeResponse(c, RESPONSE_CODE.SERVICE_UNAVAILABLE);
 }

@@ -1,3 +1,4 @@
+import { isOperatorSession } from '../../auth/identityService.js';
 /*
 *******************************************************************
 handlers/services/peeringService.js
@@ -662,36 +663,11 @@ export async function nodeInfo(c) {
   return makeResponse(c, RESPONSE_CODE.OK, response.data.data);
 }
 
-// Cache for NET_ASN to avoid querying the DB on every isUserAdmin() call.
-// Invalidated when the admin updates the config.
-let _cachedNetAsn = null;
-
-export function invalidateNetAsnCache() {
-  _cachedNetAsn = null;
-}
-
 export async function isUserAdmin(c) {
   try {
-    const state = c.var.state;
-    if (!state || !state.asn) return false;
-
-    if (_cachedNetAsn === null) {
-      const rawNetAsn =
-        (
-          await c.var.app.models.settings.findOne({
-            attributes: ["value"],
-            where: { key: "NET_ASN" },
-          })
-        )?.dataValues?.value || "";
-      _cachedNetAsn = String(rawNetAsn).replace(/^AS/i, "").trim();
-    }
-
-    const tokenAsn = String(state.asn).replace(/^AS/i, "").trim();
-    if (!_cachedNetAsn || !tokenAsn || _cachedNetAsn !== tokenAsn) return false;
-
-    return true;
-  } catch (error) {
-    c.var.app.logger.getLogger("auth").error(error);
+    return await isOperatorSession(c.var.app, c.var.authSession);
+  } catch {
+    c.var.app.logger.getLogger('auth').error('Unable to read the operator ASN.');
     return false;
   }
 }

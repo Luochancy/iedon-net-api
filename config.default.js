@@ -109,11 +109,7 @@ export default {
   },
 
   authHandler: {
-    stateSignSecret: '__DEMO__STATE_SIGN_SECRET__',
-    stateSignOptions: {
-      algorithm: 'HS256',
-      expiresIn: '10m'    // where sign-in state(via mail, pgp) expires
-    },
+    stateSignSecret: process.env.PEERHUB_OTP_SECRET || '__DEMO__OTP_SECRET__',
     agentApiKey: '__DEMO__AGENT_API_TOKEN__', // PeerAPIConfig.secret in agent
     sshKeygenPath: '/usr/bin/ssh-keygen', // path to ssh-keygen for SSH signature verification
   },
@@ -202,28 +198,77 @@ export default {
     },
   },
 
-  openAuthSettings: {
-    providers: [ 'kioubit', 'oidc' ],
-    kioubit: {
-      myDomain: 'dn42.luocynet.com',
-      notAllowed: [ 4242422189 ],
-      publicKey: './kioubitAuth.pem'
-    },
-    oidc: {
-      discoveryUrl: 'https://auth.iedon.net/.well-known/openid-configuration',
-      clientId: '',
-      clientSecret: '',
-      redirectUri: 'https://dn42.luocynet.com/openAuth?type=oidc',
-      scope: 'openid profile email dn42',
-      issuer: 'https://auth.iedon.net',
-    },
+  auth: {
+    browserOrigin: process.env.PEERHUB_BROWSER_ORIGIN || 'https://dn42.luocynet.com',
+    legacyBearerUntil: process.env.PEERHUB_LEGACY_BEARER_UNTIL,
+    providers: [
+      {
+        id: 'lyraid',
+        enabled: process.env.LYRA_OIDC_ENABLED === 'true',
+        issuer: process.env.LYRA_OIDC_ISSUER || 'https://id42.hatsnet.work',
+        redirectUri: process.env.LYRA_OIDC_REDIRECT_URI || 'https://dn42.luocynet.com/openAuth/lyraid',
+        clientId: process.env.LYRA_OIDC_CLIENT_ID,
+        clientSecret: process.env.LYRA_OIDC_CLIENT_SECRET,
+        clientAuthMethod: 'client_secret_basic',
+        idTokenAlgorithm: 'ES256',
+        scopes: ['openid', 'profile', 'dn42:asn'],
+        display: {
+          name: 'LyraID',
+          description: 'HatsNet · DN42',
+          iconUrl: '/auth-icons/lyra.svg',
+          order: 30,
+        },
+        claims: {
+          source: 'id_token',
+          asnPaths: ['/asns'],
+          primaryAsnPaths: ['/primary_asn'],
+          maintainerPaths: ['/dn42/active_mnt'],
+        },
+        trust: { mode: 'asn_grants' },
+      },
+      {
+        id: 'kioubit',
+        enabled: process.env.KIOUBIT_OIDC_ENABLED === 'true',
+        issuer: 'https://dn42.g-load.eu',
+        redirectUri: process.env.KIOUBIT_OIDC_REDIRECT_URI || 'https://dn42.luocynet.com/openAuth/kioubit',
+        clientId: process.env.KIOUBIT_OIDC_CLIENT_ID,
+        clientAuthMethod: 'none',
+        idTokenAlgorithm: 'RS256',
+        scopes: ['openid', 'dn42'],
+        display: {
+          name: 'Kioubit',
+          iconUrl: '/auth-icons/kioubit.svg',
+          order: 20,
+        },
+        claims: {
+          source: 'id_token',
+          asnPaths: ['/dn42/asn'],
+          maintainerPaths: ['/dn42/effective_mnt'],
+        },
+        trust: { mode: 'asn_grants' },
+      },
+      {
+        id: 'iedon',
+        enabled: process.env.IEDON_OIDC_ENABLED === 'true',
+        issuer: process.env.IEDON_OIDC_ISSUER || 'https://auth.iedon.net',
+        redirectUri: process.env.IEDON_OIDC_REDIRECT_URI || 'https://dn42.luocynet.com/openAuth/iedon',
+        clientId: process.env.IEDON_OIDC_CLIENT_ID,
+        clientSecret: process.env.IEDON_OIDC_CLIENT_SECRET,
+        clientAuthMethod: 'client_secret_post',
+        idTokenAlgorithm: process.env.IEDON_OIDC_ID_TOKEN_ALGORITHM || 'RS256',
+        scopes: ['openid', 'profile', 'dn42'],
+        display: { name: 'auth.dn42', description: 'iEdon Auth42', order: 10 },
+        claims: { source: 'id_token', asnPaths: ['/dn42/asn'], maintainerPaths: ['/dn42/active_mnt'] },
+        trust: { mode: 'asn_grants' },
+      },
+    ],
   },
 
   tokenSettings: {
     provider: 'default',    // default provider is using jsonwebtoken package and takes jwt configuration section bellow
     logging: true,
     jwt: {
-      secret: '__DEMO_SECRET_PEERHUB_API__',
+      secret: process.env.PEERHUB_LEGACY_JWT_SECRET || '__DEMO_SECRET_PEERHUB_API__',
       options: {
         algorithm: 'HS256',
         expiresIn: '5m'

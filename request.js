@@ -14,6 +14,11 @@ See the LICENSE file in the project root for details.
 */
 import { makeResponse, RESPONSE_CODE } from "./common/packet.js";
 import { nullOrEmpty } from "./common/helper.js";
+import { normalizeNetworkAsn, validExternalGrant } from './providers/openAuth/configuredOidc.js';
+import {
+  browserSessionKey, isBrowserOrigin, matchesSessionVersion, readBrowserSession, validCsrf,
+} from './auth/browserSession.js';
+import { allowsLegacyBearer } from './auth/identityService.js';
 
 export function requestMiddleware(app) {
   app.server.use(async (c, next) => {
@@ -25,6 +30,14 @@ export function requestMiddleware(app) {
 
     if (!app.ready) {
       return makeResponse(c, RESPONSE_CODE.SERVICE_UNAVAILABLE);
+    }
+
+    c.header('Vary', 'Origin', { append: true });
+    if (isBrowserOrigin(c)) {
+      c.header('Access-Control-Allow-Origin', app.browserAuth.origin);
+      c.header('Access-Control-Allow-Credentials', 'true');
+      c.header('Access-Control-Allow-Headers',
+        'X-PeerAPI-Version, Content-Type, Authorization, X-PeerHub-CSRF, X-PeerHub-Context');
     }
 
     if (c.req.method === "OPTIONS") {
@@ -62,6 +75,19 @@ export function requestMiddleware(app) {
     }
 
     try {
+      if (browserSessionKey(c)) {
+        const session = await readBrowserSession(c);
+        if (!session) return makeResponse(c, RESPONSE_CODE.UNAUTHORIZED);
+        if (!matchesSessionVersion(c, session)) return makeResponse(c, RESPONSE_CODE.CONFLICT);
+        if (!['GET', 'HEAD'].includes(c.req.method) && !validCsrf(c, session)) {
+          return makeResponse(c, RESPONSE_CODE.FORBIDDEN);
+        }
+        if (!session.activeAsn) return makeResponse(c, RESPONSE_CODE.FORBIDDEN);
+        c.set('authSession', session);
+        c.set('state', { asn: String(session.activeAsn), person: session.identity.profile.person });
+        return await next();
+      }
+      if (!allowsLegacyBearer(app)) return makeResponse(c, RESPONSE_CODE.UNAUTHORIZED);
       const state = await verifyAndGetState(app, c);
       if (!state) {
         return makeResponse(c, RESPONSE_CODE.UNAUTHORIZED);
@@ -124,6 +150,9 @@ function isPublicUrl(path, url) {
   // Metric endpoint is public but access is restricted by Basic Auth in metricsHandler, separately
   return (
     normalizedPath === "/auth" ||
+    ["/auth/providers", "/auth/session", "/auth/session/asn", "/auth/logout"].includes(normalizedPath) ||
+    /^\/auth\/native\/(?:query|request|challenge)$/.test(normalizedPath) ||
+    /^\/auth\/oidc\/[a-z0-9-]+\/(?:start|complete)$/.test(normalizedPath) ||
     isOtpReserveUrl(path, url) ||
     normalizedPath.startsWith("/agent/") ||
     normalizedPath.startsWith("/list/") ||
@@ -136,12 +165,19 @@ async function verifyAndGetState(app, c) {
   const header = c.req.header("Authorization");
   if (!header) return null;
 
-  const token = header.split("Bearer\x20")[1];
+  const token = /^Bearer ([A-Za-z0-9._-]+)$/i.exec(header)?.[1];
   if (!token) return null;
 
   const state = await app.token.verify(token);
   if (!state || nullOrEmpty(state.asn)) {
     return null;
   }
-  return state;
+  if (Object.hasOwn(state, 'externalOidc') && !validExternalGrant(app, state.externalOidc)) {
+    return null;
+  }
+  try {
+    return { ...state, asn: String(normalizeNetworkAsn(state.asn)) };
+  } catch {
+    return null;
+  }
 }
