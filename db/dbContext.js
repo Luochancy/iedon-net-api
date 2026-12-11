@@ -58,6 +58,19 @@ export async function useDbContext(app, dbSettings) {
 
   try {
     await sequelize.sync({ alter: dbSettings.alter || false });
+    const sessions = models.bgpSessions;
+    const table = sessions.getTableName();
+    const schema = sequelize.getQueryInterface();
+    if (!(await schema.describeTable(table)).intent_revision) {
+      // Existing installations normally start with schema alteration disabled.
+      const { type, allowNull, defaultValue } = sessions.rawAttributes.intentRevision;
+      try {
+        await schema.addColumn(table, "intent_revision", { type, allowNull, defaultValue });
+      } catch (error) {
+        // Another API process may have applied the same migration while starting up.
+        if (!(await schema.describeTable(table)).intent_revision) throw error;
+      }
+    }
   } catch (error) {
     dbLogger.error(error);
     throw error;

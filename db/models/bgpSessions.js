@@ -44,6 +44,12 @@ export const initModel = (sequelize) =>
         defaultValue: 0,
         comment: "e.g.: 1: disabled, 2: enabled, 3: pending review, 4: queued for setup, 5: queued for delete, 6: problem, 7: teardown",
       },
+      intentRevision: {
+        field: "intent_revision",
+        type: DataTypes.UUID,
+        allowNull: false,
+        defaultValue: "00000000-0000-0000-0000-000000000000",
+      },
       mtu: {
         field: "mtu",
         type: DataTypes.SMALLINT.UNSIGNED,

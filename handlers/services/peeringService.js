@@ -284,6 +284,11 @@ export async function getRouterCbParams(c, routerUuid, transaction = null, requi
     : [null, null];
 }
 
+export function routerSessionTransaction(app) {
+  // SQLite has no row locks. Acquire its write lock before checking router/session state.
+  return app.sequelize.transaction(app.sequelize.getDialect() === "sqlite" ? { type: "IMMEDIATE" } : {});
+}
+
 export async function getBgpSession(c, uuid, transaction = null) {
   const options = {
     attributes: [
@@ -422,12 +427,17 @@ export async function generalAgentHandler(c, action) {
         await transaction.rollback();
         return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
     }
-    await c.var.app.models.bgpSessions.update(
+    const [updated] = await c.var.app.models.bgpSessions.update(
       {
         status: newStatus,
+        intentRevision: randomUUID(),
       },
-      { where: { uuid: sessionUuid }, transaction }
+      { where: { uuid: sessionUuid, router: routerUuid }, transaction }
     );
+    if (updated !== 1) {
+      await transaction.rollback();
+      return makeResponse(c, RESPONSE_CODE.NOT_FOUND);
+    }
 
     await transaction.commit();
     requestAgentToSync(c, url, agentSecret, routerUuid).catch((error) => {
@@ -782,19 +792,8 @@ export async function setPeeringSession(c, modify = false) {
     }
   }
 
-  const transaction = await c.var.app.sequelize.transaction();
+  const transaction = await routerSessionTransaction(c.var.app);
   try {
-    const [url, agentSecret] = await getRouterCbParams(
-      c,
-      routerUuid,
-      transaction,
-      !isAdmin
-    );
-    if (!url || !agentSecret) {
-      await transaction.rollback();
-      return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
-    }
-
     const routerWhere = { uuid: routerUuid };
     if (!isAdmin) routerWhere.public = true;
     if (!modify && !isAdmin) routerWhere.open_peering = true;
@@ -808,13 +807,17 @@ export async function setPeeringSession(c, modify = false) {
         "ipv6_link_local",
         "link_types",
         "extensions",
-        "allowed_policies"
+        "allowed_policies",
+        "callback_url",
+        "agent_secret",
       ],
       where: routerWhere,
       transaction,
+      lock: transaction.LOCK.UPDATE,
     });
 
-    if (!routerQuery) {
+    const { callback_url: url, agent_secret: agentSecret } = routerQuery?.dataValues || {};
+    if (!url || !agentSecret) {
       await transaction.rollback();
       return makeResponse(c, RESPONSE_CODE.ROUTER_NOT_AVAILABLE);
     }
@@ -1053,6 +1056,7 @@ export async function setPeeringSession(c, modify = false) {
       status: routerQuery.dataValues.auto_peering
         ? PEERING_STATUS.QUEUED_FOR_SETUP
         : PEERING_STATUS.PENDING_APPROVAL,
+      intentRevision: randomUUID(),
       ipv4: _ipv4 || null,
       ipv6: _ipv6 || null,
       ipv6LinkLocal: _ipv6_link_local || null,
@@ -1069,10 +1073,14 @@ export async function setPeeringSession(c, modify = false) {
     if (modify && _sessionUuid) {
       const updateWhere = { uuid: _sessionUuid, router: routerUuid };
       if (!isAdmin) updateWhere.asn = peerAsn;
-      await c.var.app.models.bgpSessions.update(
+      const [updated] = await c.var.app.models.bgpSessions.update(
         options,
         { where: updateWhere, transaction }
       );
+      if (updated !== 1) {
+        await transaction.rollback();
+        return makeResponse(c, RESPONSE_CODE.NOT_FOUND);
+      }
     } else {
       await c.var.app.models.bgpSessions.create(options, { transaction });
     }
@@ -1138,27 +1146,6 @@ export async function getPeeringSession(c) {
   }
 
   return makeResponse(c, RESPONSE_CODE.OK, { session });
-}
-
-export async function deleteDbSession(c, sessionUuid) {
-  const rows = await c.var.app.models.bgpSessions.destroy({
-    where: { uuid: sessionUuid },
-  });
-  if (rows !== 1) throw new Error(`Unexpected affected rows. ${rows}`);
-}
-
-export async function modifyDbSessionStatus(c, sessionUuid, status, lastError) {
-  const truncatedError =
-    typeof lastError === "string" && lastError.length > 255
-      ? lastError.slice(0, 255)
-      : lastError || null;
-  await c.var.app.models.bgpSessions.update(
-    {
-      status,
-      lastError: truncatedError,
-    },
-    { where: { uuid: sessionUuid } }
-  );
 }
 
 export async function requestAgentToSync(c, url, agentSecret, routerUuid) {

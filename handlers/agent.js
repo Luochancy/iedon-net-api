@@ -16,12 +16,8 @@ import { randomUUID } from "crypto";
 import { bcryptCompare } from "../common/helper.js";
 import { makeResponse, RESPONSE_CODE } from "../common/packet.js";
 import {
-  deleteDbSession,
-  modifyDbSessionStatus,
   PEERING_STATUS,
-  requestAgentToSync,
   getRouterCbParams,
-  getBgpSession,
   isDirectLikeLinkType,
 } from "./services/peeringService.js";
 import { createEmptyProbeSnapshot, getProbeSnapshots, deleteProbeEntries } from "./services/probeService.js";
@@ -89,6 +85,7 @@ async function sessions(c, router) {
         "asn",
         "router",
         "status",
+        "intent_revision",
         "ipv4",
         "ipv6",
         "ipv6_link_local",
@@ -112,6 +109,7 @@ async function sessions(c, router) {
         asn: result[i].dataValues.asn,
         router: result[i].dataValues.router,
         status: result[i].dataValues.status,
+        revision: result[i].dataValues.intent_revision,
         ipv4: result[i].dataValues.ipv4,
         ipv6: result[i].dataValues.ipv6,
         ipv6LinkLocal: result[i].dataValues.ipv6_link_local,
@@ -248,58 +246,42 @@ async function probeSummary(c, router) {
 }
 
 async function modify(c, router) {
-  const { status, session, lastError } = c.var.body || {};
-  const sessionUuid = session;
+  const { status, expectedStatus, session, revision, lastError } = c.var.body || {};
   if (
-    status === undefined ||
-    status === null ||
-    isNaN(status) ||
-    !Object.values(PEERING_STATUS).includes(status) ||
-    !sessionUuid ||
-    typeof sessionUuid !== "string"
+    typeof session !== "string" || !session || typeof revision !== "string" || !revision ||
+    !validAgentTransition(expectedStatus, status) ||
+    (lastError != null && typeof lastError !== "string")
   ) {
     return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
   }
 
+  const { bgpSessions } = c.var.app.models;
+  const where = { uuid: session, router, intentRevision: revision, status: expectedStatus };
+  const stale = () => c.json({ code: RESPONSE_CODE.CONFLICT, message: "session intent changed", data: null }, 409);
   try {
-    const currentSession = await getBgpSession(c, sessionUuid);
-    if (!currentSession || currentSession.router !== router) {
-      return makeResponse(c, RESPONSE_CODE.NOT_FOUND);
-    }
-
-    const [url, agentSecret] = await getRouterCbParams(
-      c,
-      currentSession.router,
-      null,
-      false
-    );
-    if (!url || !agentSecret) {
-      return makeResponse(c, RESPONSE_CODE.ROUTER_OPERATION_FAILED);
-    }
-
     if (status === PEERING_STATUS.DELETED) {
+      const current = await bgpSessions.findOne({ attributes: ["asn"], where });
+      if (!current || await bgpSessions.destroy({ where }) !== 1) return stale();
       await Promise.allSettled([
-        deleteDbSession(c, sessionUuid),
-        deleteProbeEntries(c, sessionUuid),
-        c.var.app.redis.deleteData(`session:${sessionUuid}`),
-        c.var.app.redis.removeEnumSession(`enum:${currentSession.asn}`, sessionUuid),
+        deleteProbeEntries(c, session),
+        c.var.app.redis.deleteData(`session:${session}`),
+        c.var.app.redis.removeEnumSession(`enum:${current.dataValues.asn}`, session),
       ]);
     } else {
-      await modifyDbSessionStatus(c, sessionUuid, status, lastError || null);
+      const [updated] = await bgpSessions.update({ status, lastError: lastError?.slice(0, 255) || null }, { where });
+      if (updated !== 1) return stale();
     }
-
-    requestAgentToSync(c, url, agentSecret, currentSession.router).catch(
-      (error) => {
-        c.var.app.logger
-          .getLogger("fetch")
-          .error(`Failed to request agent to sync: ${error}`);
-      }
-    );
   } catch (error) {
     c.var.app.logger.getLogger("app").error(error);
     return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);
   }
   return makeResponse(c, RESPONSE_CODE.OK);
+}
+
+function validAgentTransition(expected, status) {
+  const { ENABLED, PROBLEM, QUEUED_FOR_SETUP, QUEUED_FOR_DELETE, TEARDOWN, DELETED } = PEERING_STATUS;
+  if (expected === QUEUED_FOR_DELETE) return status === DELETED;
+  return [QUEUED_FOR_SETUP, ENABLED, PROBLEM].includes(expected) && [ENABLED, PROBLEM, TEARDOWN].includes(status);
 }
 
 // Parse BIRD LG "since" field which may contain trailing info text

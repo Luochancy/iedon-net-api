@@ -26,6 +26,7 @@ import {
   generalAgentHandler,
   isUserAdmin,
   extractIxId,
+  routerSessionTransaction,
 } from "./services/peeringService.js";
 import {
   getUpdateSettings,
@@ -333,46 +334,62 @@ const handlers = {
     if (nullOrEmpty(routerUuid) || typeof routerUuid !== "string")
       return makeResponse(c, RESPONSE_CODE.BAD_REQUEST);
 
-    const legacyIxKeys = new Set();
+    const app = c.var.app;
+    let linkTypes;
+    let transaction;
     try {
-      const existing = await c.var.app.models.routers.findOne({
+      transaction = await routerSessionTransaction(app);
+      const existing = await app.models.routers.findOne({
         attributes: ["link_types"],
         where: { uuid: routerUuid },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
       });
-      if (existing?.dataValues?.link_types) {
-        try {
-          const parsed = JSON.parse(existing.dataValues.link_types);
-          if (Array.isArray(parsed)) {
-            for (const lt of parsed) {
-              const ixId = extractIxId(lt);
-              if (ixId) legacyIxKeys.add(`router:${routerUuid}:ixInterface:${ixId}`);
-            }
-          }
-        } catch {
-          // ignore malformed JSON
-        }
+      if (!existing) {
+        await transaction.rollback();
+        return makeResponse(c, RESPONSE_CODE.NOT_FOUND);
       }
-      const cachedMetric = await c.var.app.redis.getData(`router:${routerUuid}`);
-      if (Array.isArray(cachedMetric?.ixInterfaces)) {
-        for (const ix of cachedMetric.ixInterfaces) {
-          if (ix?.id) legacyIxKeys.add(`router:${routerUuid}:ixInterface:${ix.id}`);
-        }
+      const sessionCount = await app.models.bgpSessions.count({ where: { router: routerUuid }, transaction });
+      if (sessionCount > 0) {
+        await transaction.rollback();
+        return c.json({
+          code: RESPONSE_CODE.CONFLICT,
+          message: "Delete this router's sessions and wait for the agent to finish cleanup before deleting the router.",
+          data: { sessionCount },
+        }, 409);
       }
-
-      const rows = await c.var.app.models.routers.destroy({
-        where: {
-          uuid: routerUuid,
-        },
-      });
+      linkTypes = existing.dataValues.link_types;
+      const rows = await app.models.routers.destroy({ where: { uuid: routerUuid }, transaction });
       if (rows !== 1) throw new Error(`Unexpected affected rows. ${rows}`);
+      await transaction.commit();
     } catch (error) {
-      c.var.app.logger.getLogger("app").error(error);
+      if (transaction && !transaction.finished) await transaction.rollback();
+      app.logger.getLogger("app").error(error);
       return makeResponse(c, RESPONSE_CODE.SERVER_ERROR);
     }
+
+    const legacyIxKeys = new Set();
+    try {
+      const parsed = JSON.parse(linkTypes);
+      if (Array.isArray(parsed)) {
+        for (const type of parsed) {
+          const ixId = extractIxId(type);
+          if (ixId) legacyIxKeys.add(`router:${routerUuid}:ixInterface:${ixId}`);
+        }
+      }
+    } catch {
+      // Ignore malformed legacy metadata.
+    }
+    const cachedMetric = await app.redis.getData(`router:${routerUuid}`);
+    if (Array.isArray(cachedMetric?.ixInterfaces)) {
+      for (const ix of cachedMetric.ixInterfaces) {
+        if (ix?.id) legacyIxKeys.add(`router:${routerUuid}:ixInterface:${ix.id}`);
+      }
+    }
     await Promise.allSettled([
-      c.var.app.redis.deleteData(`router:${routerUuid}`),
-      c.var.app.redis.deleteData(`router:${routerUuid}:directInterface`),
-      ...Array.from(legacyIxKeys).map((key) => c.var.app.redis.deleteData(key)),
+      app.redis.deleteData(`router:${routerUuid}`),
+      app.redis.deleteData(`router:${routerUuid}:directInterface`),
+      ...Array.from(legacyIxKeys).map((key) => app.redis.deleteData(key)),
     ]);
     return makeResponse(c, RESPONSE_CODE.OK);
   },
